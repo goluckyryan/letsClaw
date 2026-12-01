@@ -33,6 +33,7 @@ import behavior
 import config as configlib
 import config_edit
 import paths
+import memory
 import session as store
 import skills as skilllib
 import voice
@@ -653,6 +654,7 @@ class Session:
         # skills are off or none are installed. Moves on the same paths as the
         # behavior layers, never on /reload.
         self.skills_block = ""
+        self.memory_block = ""
         self.history = []
         self.tools = []
         self.schemas = []
@@ -1063,12 +1065,12 @@ class Session:
                 "expandable": sum(1 for m in self.history if m.get("digest"))}
 
     def fresh_history(self, carryover=""):
-        """System message: the three behavior layers, the skills catalog, then
+        """System message: behavior, the skills catalog, curated facts, then
         the carryover.
 
         base (every session) → model (per model entry) → session (per session,
         so per channel for Discord) → skills (a listing of skills.py's catalog,
-        never a skill's body) → carryover (the rollover handoff).
+        never a skill's body) → curated facts → carryover (the rollover handoff).
 
         The base (identity + tool notes) is in the prompt even when a session
         has neither of the other two. The carryover stays last, and that is
@@ -1084,6 +1086,8 @@ class Session:
             content += SESSION_MARKER + self.session_behavior
         if self.skills_block:
             content += SKILLS_MARKER + self.skills_block
+        if self.memory_block:
+            content += memory.MEMORY_MARKER + self.memory_block
         if carryover:
             content += CARRYOVER_MARKER + carryover
         return [{"role": "system", "content": content}]
@@ -1112,7 +1116,9 @@ class Session:
         entry = (self.config.get("models", {}) or {}).get(self.model_name) or {}
         _, _, self.session_behavior = await self.manager.behavior_for(
             entry, self.name)
+        self.memory_block = await asyncio.to_thread(memory.curated, self.config, self.name)
         self._rebuild_system_message()
+        self._last_used = None
 
     async def refresh_behavior(self):
         """Re-read the three layers from disk, for a window about to be rebuilt.
@@ -1137,7 +1143,10 @@ class Session:
         skills_block = await self.manager.skills_catalog()
         skills_moved = skills_block != self.skills_block
         self.skills_block = skills_block
-        if fresh == was and not skills_moved:
+        memory_block = await asyncio.to_thread(memory.curated, self.config, self.name)
+        memory_moved = memory_block != self.memory_block
+        self.memory_block = memory_block
+        if fresh == was and not skills_moved and not memory_moved:
             return []
         (self.base_behavior, self.behavior, self.session_behavior) = fresh
 
@@ -1147,6 +1156,8 @@ class Session:
         moved = [names[i] for i in range(3) if was[i] != fresh[i]]
         if skills_moved:
             moved.append("skills catalog")
+        if memory_moved:
+            moved.append("curated memory")
         self.emit(ev("notice", level="info",
                      text="behavior re-read from disk: " + ", ".join(moved)))
         return moved
@@ -3409,7 +3420,8 @@ class Session:
                     "base": self.base_behavior or "",
                     "behavior": self.behavior or "",
                     "session_behavior": self.session_behavior or "",
-                    "skills": self.skills_block or ""}
+                    "skills": self.skills_block or "",
+                    "memory": self.memory_block or ""}
         if name == "skills":
             # Read-only, so above the busy guard with /info and /behavior: the
             # moment you most want to know whether there was a skill to read is
@@ -3658,6 +3670,7 @@ class Session:
         (self.base_behavior, self.behavior,
          self.session_behavior) = await self.manager.behavior_for(entry, self.name)
         self.skills_block = await self.manager.skills_catalog()
+        self.memory_block = await asyncio.to_thread(memory.curated, self.config, self.name)
         self._rebuild_system_message()
         # Two things just moved under the measurement, not one. history[0] was
         # rebuilt from a different model's behavior layers, so _last_used sizes
@@ -3730,7 +3743,8 @@ class SessionManager:
         # Built once: Tool objects are stateless, and the schemas are identical
         # for every session, so count_tools is paid once rather than per session.
         self._tools = build_tools(tools_cfg, workdir=workdir,
-                                  files_dir=paths.files_root(config))
+                                  files_dir=paths.files_root(config),
+                                  memory_config=config)
         self._schemas = [t.spec for t in self._tools]
         self._tools_tok = count_tools(self._schemas)
 
@@ -4099,7 +4113,8 @@ class SessionManager:
             workdir = tools_cfg.get("workdir") or str(paths.REPO_ROOT)
             from tools import build_tools
             new_tools_list = build_tools(tools_cfg, workdir=workdir,
-                                         files_dir=paths.files_root(fresh))
+                                         files_dir=paths.files_root(fresh),
+                                         memory_config=fresh)
             new_schemas = [t.spec for t in new_tools_list]
             new_tools_tok = count_tools(new_schemas)
         # TypeError/AttributeError/KeyError alongside the rest: a half-finished
@@ -4373,6 +4388,10 @@ class SessionManager:
             # === CONTINUED SESSION === block a rollover left in the system
             # message — a model-written handoff that cannot be regenerated.
             s.history = payload["messages"]
+            # Restored windows keep their exact prefix, not facts read at startup.
+            prefix = s.history[0].get("content", "") if s.history else ""
+            s.memory_block = prefix.partition(CARRYOVER_MARKER)[0].partition(
+                memory.MEMORY_MARKER)[2]
             s.load_state(payload)
             await self._adopt_session_id(s, payload)
             self.sessions[name] = s

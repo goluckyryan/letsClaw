@@ -641,8 +641,10 @@ async def run_client(url, session_name, render, token=""):
                                         f"{e['session_behavior']}")
                         if e.get("skills"):
                             render.line(f"\n🧰 Skills catalog:\n{e['skills']}")
+                        if e.get("memory"):
+                            render.line(f"\n📄 Curated memory:\n{e['memory']}")
                         if not any(e.get(k) for k in
-                                   ("base", "behavior", "session_behavior")):
+                                   ("base", "behavior", "session_behavior", "skills", "memory")):
                             render.line("\nNo behavior file loaded.")
                     elif "skill_list" in e:
                         render.show_skills(e)

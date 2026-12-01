@@ -1952,6 +1952,7 @@ function response(e) {
           + e.session_behavior + '\n```\n';
     }
     if (e.skills) md += '**skills catalog**\n```markdown\n' + e.skills + '\n```\n';
+    if (e.memory) md += '**curated memory**\n```markdown\n' + e.memory + '\n```\n';
     return msg('llm', '📄', renderMd(md || '_No behavior file loaded._'));
   }
   if (e.skill_list) return showSkills(e);

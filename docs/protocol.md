@@ -90,6 +90,8 @@ Six verbs, all JSON text frames keyed on `"t"`. Malformed JSON gets a non-fatal 
 
 `restart` has to sit above the busy guard for a second reason of its own: the whole content of its refusal is *which* sessions are busy, and below the guard a `/restart` typed into a busy session would never get past "a turn is running in this session".
 
+`behavior` returns `base`, `behavior`, `session_behavior`, `skills` and `memory`: the loaded text for this window, not a fresh disk read. `memory` is empty when no curated facts are loaded. All three clients display it.
+
 ### Core → client
 
 Every event carries `seq` and `session`, stamped by `Session.emit` (`Session.emit()`).

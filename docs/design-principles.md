@@ -62,9 +62,11 @@ The corollary is that machinery must not *also* be prompt. `strip_directive_sect
 
 ## 3. No hidden token injection
 
-The context is the behavior files plus the conversation. Nothing else. No framework preamble, no injected tool preamble beyond the schemas, no silent memory retrieval.
+The context is the behavior files plus the conversation and explicitly enabled file-backed additions. No framework preamble, no injected tool preamble beyond the schemas, no silent memory retrieval.
 
-The skills catalog is the one listing beside them, and it is held to the same rule: it is off unless `skills.enabled` says so, it is visible in `/behavior`, it is counted in `history[0]`, and it never carries a skill's body — the model reads the body with `read_file` when it chooses to, and that read is a tool call in the transcript like any other. Injecting the matching skill's text would be easier and would break this principle.
+The skills catalog is a listing beside them, and it is held to the same rule: it is off unless `skills.enabled` says so, it is visible in `/behavior`, it is counted in `history[0]`, and it never carries a skill's body — the model reads the body with `read_file` when it chooses to, and that read is a tool call in the transcript like any other. Injecting the matching skill's text would be easier and would break this principle.
+
+Curated facts follow the same rule: `memory.curated_dir` opts in, `/behavior` shows the exact loaded block, and `history[0]` accounts for its tokens. Only global and explicitly mapped project files are read, at window rebuilds; the journal is searched through the visible `recall` tool, never silently injected.
 
 This is why the token counts in the `⚡` line can be trusted, and it is the thing to protect hardest when adding a feature: a feature that quietly adds tokens to every prompt has broken the one promise the README opens with.
 

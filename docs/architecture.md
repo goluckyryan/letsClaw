@@ -84,7 +84,8 @@ Two names in that node are not core commands: `/session` lives in the clients �
 
 | file | lines | owns |
 |---|---|---|
-| `source/core.py` | 4593 | **the engine.** `Session` (one conversation), `SessionManager` (all of them), config reload, rollover, the thinking pad, commands |
+| `source/core.py` | 4612 | **the engine.** `Session` (one conversation), `SessionManager` (all of them), config reload, rollover, the thinking pad, commands |
+| `source/memory.py` | 108 | **long-term read-back.** Bounded curated facts and keyword recall of handoffs and the session index |
 | `source/session.py` | 891 | **the disk layer.** Live store, archives, the journal, the handoff summariser, the id registry |
 | `source/server.py` | 1376 | **the transport.** aiohttp routes, the WebSocket handler, the Host and Origin guards, auth, backpressure |
 | `source/llm_engine.py` | 1170 | **the model.** Two transports (`chat` and `raw`), streaming, tool-call parsing, resume |
@@ -93,16 +94,16 @@ Two names in that node are not core commands: `/session` lives in the clients �
 | `source/skills.py` | 295 | **the skills catalog.** `SkillCatalog` scans the `skills.dirs` roots, parses each `SKILL.md`'s frontmatter, and renders the catalog block within `skills.max_catalog_tokens`. Synchronous and pure — no asyncio, no session — so the core calls it through `asyncio.to_thread`. See [Skills](#skills-a-catalog-never-a-body) |
 | `source/config_edit.py` | 289 | rewriting the `webui:` block of `config.yaml` **as text**, so the file's comments survive a save |
 | `source/ssh_forward.py` | 816 | **model servers over ssh.** One supervised `ssh -N -L` child per model entry that names an `ssh_forward`, on a port the core picks itself |
-| `source/tools.py` | 957 | `exec`, `read_file`, `write_file`, `list_dir`, `show_image`, the search and edit tools, … and their JSON schemas |
+| `source/tools.py` | 976 | `exec`, `read_file`, `write_file`, `list_dir`, `show_image`, the search and edit tools, … and their JSON schemas |
 | `source/logging_setup.py` | 107 | one rotating log file **per writer** (`letclaw-core.log`, `letclaw-discord.log`), because two processes sharing one file cannot rotate it safely |
 | `source/voice.py` | 218 | **the WebUI's voice.** The `voice:` section read and floored per request, whether the core can speak (and why not, for `/info`), and piper synthesis, loaded only on first use. Behind `POST /speak`; the spoken-script rewrite behind `POST /narrate` is `build_spoken_script` in `session.py`, and the cleaner and chunker are JavaScript in `app.js` |
 | `source/token_counter.py` | 220 | counts with tiktoken's `cl100k_base`, cached under `state/tiktoken/` so it is fetched once ever rather than once per reboot; degrades loudly to 4-chars-per-token if the vocab cannot be loaded at all |
 | `source/paths.py` | 151 | `REPO_ROOT` and `resolve()` — [principle 15](design-principles.md#15-one-definition-of-where-the-repo-is) |
 | `source/version.py` | 25 | `__version__` — the release number, and the only place it lives. Separate from `PROTOCOL_VERSION` in `core.py`: that says whether a client can talk to the core at all, this says which build is running. **Every commit bumps it**, because several agents commit to this tree and a number that moves on judgement of "worth a bump?" stops moving |
 | `source/chunker.py` | 307 | fence-aware message splitting; separate so it tests without `discord.py` |
-| `source/chat.py` | 900 | the terminal client |
+| `source/chat.py` | 902 | the terminal client |
 | `source/ui.py` | 86 | the terminal client's spinner and TTFT line |
-| `source/discord_client.py` | 2639 | the Discord client |
+| `source/discord_client.py` | 2642 | the Discord client |
 | `source/discord_probe.py` | 49 | **"should the bot be started?", answered once.** `serve.sh` and `install.sh` both run it and read the verdict off the exit code, because the answer depends on the config, the token and the core's URL and one copy of that logic cannot disagree with itself |
 | `web/` | 3418 (`app.js`) | the browser client (`index.html`, `app.js`, `style.css`) — vanilla JS, no build step |
 
@@ -245,7 +246,7 @@ Rollover is evaluated only after the tool loop has fully drained, so no `tool_ca
 
 - **`call_round(...)`** — the single funnel for every model call. Measures TTFT, dispatches to `chat_with_tools` or `resume_round`, then `tally`, then journals **every path by construction**. This is the only place a pad's reasoning is ever recorded, since the pad never enters history.
 - **`tally(result, history_shaped=True)`** — folds one round's usage in. **`history_shaped=False` for resumed rounds**: a resume's prompt carries the thinking pad, which never reaches history, so letting it set `last_prompt` would measure the window tens of thousands of tokens fuller and trip a spurious rollover. When `history_shaped=True` it does the converse and **publishes `_last_used` immediately**, not just at turn end: the prompt just sent *was* the current history, so it is a live measurement, and the pad wall reads it on every round. That is what lets a tool result landing mid-turn move the wall. See trap 7 for the obligation this creates.
-- **`run_tools(result)`** — appends the assistant message (substituting `"{}"` for truncated calls so history stays server-valid), **reserves every result slot up front** with `"error: cancelled"` so a turn torn off mid-loop still leaves a well-formed history, then per call: emit `tool_call` *before* running, jot, run, **full output to the journal and clipped output to the model**, emit `tool_result`. A run of consecutive read-only calls (`PARALLEL_SAFE` in tools.py — `read_file`, `list_dir` and the three search tools) runs together through `asyncio.gather`, so three two-second reads take the two of the slowest; a write and an exec run alone, in their issued position, so a read after the write of the same path keeps the order the model meant. Results and `tool_result` events land in completion order; the slots, and the history, stay in issue order.
+- **`run_tools(result)`** — appends the assistant message (substituting `"{}"` for truncated calls so history stays server-valid), **reserves every result slot up front** with `"error: cancelled"` so a turn torn off mid-loop still leaves a well-formed history, then per call: emit `tool_call` *before* running, jot, run, **full output to the journal and clipped output to the model**, emit `tool_result`. A run of consecutive read-only calls (`PARALLEL_SAFE` in tools.py — `read_file`, `list_dir`, `recall` and the three search tools) runs together through `asyncio.gather`, so three two-second reads take the two of the slowest; a write and an exec run alone, in their issued position, so a read after the write of the same path keeps the order the model meant. Results and `tool_result` events land in completion order; the slots, and the history, stay in issue order.
 - **`push_reasoning_stat(...)`** — counts only the new slice, **cutting at the last space**, because a token carries its leading space (`" alpha"` is one token; `"alpha"` + `" "` is two) and cutting anywhere else inflates the running sum.
 
 ### Token accounting
@@ -303,14 +304,15 @@ content = self.base_behavior                                    # models/base.md
 if self.behavior:         content += "\n=== BEHAVIOR ===\n" + self.behavior
 if self.session_behavior: content += SESSION_MARKER + self.session_behavior
 if self.skills_block:     content += SKILLS_MARKER + self.skills_block   # a listing, not a layer
+if self.memory_block:     content += memory.MEMORY_MARKER + self.memory_block
 if carryover:             content += CARRYOVER_MARKER + carryover
 ```
 
-**The ordering is load-bearing.** `carryover()` recovers layer 4 by partitioning on `CARRYOVER_MARKER` and taking everything *after* it. Anything appended below would be read back as part of the handoff and re-appended on the next rebuild — growing the prompt every turn. That is why the skills catalog sits above the marker, not at the end where an addition would naturally go.
+**The ordering is load-bearing.** `carryover()` recovers layer 4 by partitioning on `CARRYOVER_MARKER` and taking everything *after* it. Anything appended below would be read back as part of the handoff and re-appended on the next rebuild — growing the prompt every turn. That is why the skills catalog and curated facts sit above the marker, not at the end where an addition would naturally go.
 
 Corollary: a session-behavior file containing the literal string `=== CONTINUED SESSION ===` will silently corrupt this.
 
-**Three places rebuild `history[0]`, and each must round-trip `carryover()`:** `reload_session_behavior()`, `roll_over()`, `use_model()`. `use_model()` and `refresh_behavior()` are also where `skills_block` is set — `use_model()` because `SessionManager.get` and `restore` build every session through it. `restore()` avoids the problem differently — by assigning history *after* `use_model`, which would otherwise destroy the carryover.
+**Three places rebuild `history[0]`, and each must round-trip `carryover()`:** `reload_session_behavior()`, `roll_over()`, `use_model()`. `use_model()` and `refresh_behavior()` are also where `skills_block` and `memory_block` are set — `use_model()` because `SessionManager.get` and `restore` build every session through it. `restore()` avoids the problem differently — by assigning history *after* `use_model`, which would otherwise destroy the carryover.
 
 `apply_config` is deliberately **not** a fourth: it leaves `history` alone on purpose, because the prefix it would rebuild is the one the server has already tokenised, and rebuilding it mid-conversation costs every live session its KV cache for a behavior edit it did not ask for. An edited file is picked up instead by `refresh_behavior()` at the next rollover, `/clear` or `/new` — the paths that were going to replace the prefix anyway.
 
@@ -332,6 +334,16 @@ The rollover summariser never sees the three layers: they are re-read verbatim i
 The third layer is keyed on the **session name**, which is what makes a per-Discord-channel file work without the core knowing Discord exists — the bot names each session after its channel (`auto_names` → `dudus-den-solaris`), so `models/sessions/dudus-den-solaris.md` is that channel's file. The same mechanism covers `terminal.md` and any WebUI session, which a channel-id-keyed design would have excluded. A directory rather than a config map, because sessions spring into existence on attach: dropping the file in is the whole operation.
 
 The name becomes a filename by the same rule `state/` uses — everything outside `[A-Za-z0-9-_.]` becomes `_` — and the result must sit directly in `session_dir` or it is refused. Both guards matter: `?session=` is not validated on attach (trap 11), so a session named `../../etc/passwd` can exist, and this is the one place a session name becomes a path that is *read*. `session_behavior_path()` is where that rule lives; replicate it if you add another.
+
+### Curated memory and recall
+
+`source/memory.py` owns two read-only operations. `curated(config, session_name)` reads `global.md` and the project named by `memory.projects[session_name]` from `memory.curated_dir`; an unset directory means off. No project is inferred from a session name. File reads run through `asyncio.to_thread` at prompt rebuild boundaries, including rename. Each file has a hard 4,000-character limit; oversize, unreadable, invalid project names, reserved prompt markers and symlinks outside the root yield visible warnings instead of partial facts. Missing and empty files contribute nothing. Files are manually curated facts with dates and source sessions, not instructions or a journal dump.
+
+`Session.memory_block` goes above the carryover and is exposed as `/behavior`'s `memory` field in every client. Restoring a saved history extracts its saved memory block rather than claiming startup's disk read is what the window contains. A configuration reload leaves the prefix alone; rollover, clear, new or model switch pick up current files. Rename reselects the mapped project and invalidates the prompt measurement.
+
+`recall(config, query, limit)` searches the handoff journal and `conversation.sessions_dir/index.jsonl`. It reads at most the newest 2 MiB of each, skips an incomplete first line, matches all literal query words on one line case-insensitively and returns newest matches per source. Queries are capped at 512 characters, limits at 20 matches per source (default five), and snippets at 600 characters. Results carry file paths, line positions (tail-relative when bounded) and journal headings when available. A bounded scan is explicitly marked; ordinary tool-output clipping still applies. Read errors are returned, not mistaken for no matches.
+
+The tool is gated by the ordinary tool allowlist and runs off-loop; it is in `PARALLEL_SAFE`. It searches across sessions, so neither it nor global facts are suitable for separating mutually untrusted users. No memory writer, automatic extraction, embedding model or supervisor is involved. The existing append-only handoff writer is unchanged.
 
 ### Skills: a catalog, never a body
 
@@ -473,6 +485,8 @@ The typed command — what `off`/`collapse`/`expand` each persist to, and why th
 
 **Restart-only settings:** `core.bind`, `core.port`, and the three keys that `logging_setup.configure()` reads once when it installs the handlers — `logging.file`, `logging.max_bytes`, `logging.backups`. `logging.level` is not among them: `_reload` sets it on the root logger. Nor is `core.allowed_hosts`, which `_host_ok` reads off the live config dict on every request, so the in-place mutation in step 3 is what delivers it.
 
+Curated-memory configuration is read at prompt rebuild boundaries, not applied to an existing prefix. The `recall` tool's source paths are rebuilt with the tool set on reload.
+
 ### Which key is in which tier
 
 The three tiers, in full. The same division is stated for an operator in the README's [reloading config](../README.md#reloading-config); this is the list a change has to be checked against, because a key can only move between tiers by someone changing where it is read.
@@ -586,7 +600,7 @@ Collected from reading the code. Each of these has a comment in the source expla
 4. **`self.config` is mutated in place, never rebound.**
 5. **`LIVE_SCHEMA` bumps discard users' live conversations.**
 6. **`/new` is irreversible**; `/clear` is not. Do not make them more alike.
-7. **`_last_used` is published mid-turn** by `tally` on every round where `history_shaped=True`, so the pad wall tracks the window as tool results land. The corollary: **every path that changes what the next prompt contains must clear it.** That is `repair_history`, `apply_config` (when the tool schemas moved — the history is untouched, but the other half of the prompt is not), `_digest_turn`, `_expand_digests`, the `max_history` trim in `_after_turn`, `roll_over`, `use_model`, and both `/clear` and `/new`. Nine sites; the only other two assignments are `__init__` and `load_state`, which set the value rather than invalidating it. The easy-to-miss ones are `apply_config` and `_expand_digests`: neither reshapes `history` the way a trim does, and both change what the next prompt holds. Leave it set and the next headroom check reads a window that no longer exists, then rolls over to relieve pressure that call had already relieved.
+7. **`_last_used` is published mid-turn** by `tally` on every round where `history_shaped=True`, so the pad wall tracks the window as tool results land. The corollary: **every path that changes what the next prompt contains must clear it.** That is `repair_history`, `apply_config` (when the tool schemas moved — the history is untouched, but the other half of the prompt is not), `_digest_turn`, `_expand_digests`, the `max_history` trim in `_after_turn`, `roll_over`, `use_model`, `reload_session_behavior`, and both `/clear` and `/new`. Ten sites; the only other two assignments are `__init__` and `load_state`, which set the value rather than invalidating it. The easy-to-miss ones are `apply_config` and `_expand_digests`: neither reshapes `history` the way a trim does, and both change what the next prompt holds. Leave it set and the next headroom check reads a window that no longer exists, then rolls over to relieve pressure that call had already relieved.
 8. **`persist()` writes `settled(history)` but does not modify the live history** — disk and memory intentionally disagree after an interrupted turn until `repair_history()` runs. Don't "fix" it.
 9. **`/reload` is intentionally outside the turn lock** (`Session.command()`). Taking it deadlocks, because `reload` defers busy sessions and would defer the one that asked.
 10. **An unknown command issued during a turn reports "a turn is running"**, not "unknown command" — the lock check precedes the fall-through.

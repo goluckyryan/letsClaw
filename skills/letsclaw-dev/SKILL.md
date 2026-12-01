@@ -20,7 +20,8 @@ The repo root is where `serve.sh` lives. Resolve every path below against it.
 - `Session.emit()` is synchronous. Never add an `await` to it, to
   `Subscriber.push`, or to any streaming callback.
 - Nothing goes into `history[0]` that is not a behavior file, the skills
-  catalog, or the carryover. The carryover stays last.
+  catalog, explicitly configured curated memory, or the carryover. The carryover
+  stays last; file-backed additions must be opt-in, counted and visible in `/behavior`.
 - Blocking work in the core (file reads, directory scans) goes through
   `asyncio.to_thread`.
 - `self.config` is mutated in place, never rebound.

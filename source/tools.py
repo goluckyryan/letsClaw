@@ -24,6 +24,7 @@ from pathlib import Path
 
 import config as config_lib
 import paths
+import memory
 
 DEFAULT_MAX_OUTPUT = 8000
 
@@ -42,7 +43,7 @@ DEFAULT_MAX_OUTPUT = 8000
 # different name. A new read-only tool earns a name here; the loop in core.py
 # never decides for itself.
 PARALLEL_SAFE = frozenset({"read_file", "list_dir", "search_and_inspect",
-                           "inspect_file", "inspect_symbol"})
+                           "inspect_file", "inspect_symbol", "recall"})
 
 # Every tool takes this, and no handler ever sees it: it is there so a client
 # can say what the agent is doing while it does it. The Discord bridge is the
@@ -389,7 +390,7 @@ def denied_command(command: str, deny) -> str | None:
 
 
 def build_tools(cfg: dict | None = None, workdir: str | None = None,
-                files_dir=None) -> list:
+                files_dir=None, memory_config=None) -> list:
     """Create the enabled tools from the config's tools: section.
 
     workdir is the default working directory for exec and the base the model is
@@ -399,6 +400,7 @@ def build_tools(cfg: dict | None = None, workdir: str | None = None,
     files_dir is webui.files_dir, resolved. It arrives as a parameter rather
     than being read here because this function is handed only the tools:
     section, and the one caller that has the whole config is the core.
+    memory_config is that full config, for recall's journal and index paths.
     """
     cfg = cfg or {}
     base = str(Path(workdir).expanduser()) if workdir else "."
@@ -407,7 +409,7 @@ def build_tools(cfg: dict | None = None, workdir: str | None = None,
         return []
     allow = cfg.get("allow", ["exec", "read_file", "write_file", "list_dir",
                               "show_image", "search_and_inspect", "inspect_file",
-                              "inspect_symbol", "edit_file", "run_and_capture"])
+                              "inspect_symbol", "edit_file", "run_and_capture", "recall"])
     # `allow: exec` is the natural way to write a one-item list and YAML hands
     # it back as a string, which set() would spell out into {'e','x','c'} —
     # four tool names that do not exist, and every real tool quietly gone.
@@ -805,7 +807,24 @@ def build_tools(cfg: dict | None = None, workdir: str | None = None,
                              f"{_truncate(s, CAPTURE_STREAM_CAP)}")
         return "\n\n".join(parts)
 
+    async def recall(query: str, limit: int = 5) -> str:
+        return await asyncio.to_thread(memory.recall, memory_config or {}, query, limit)
+
     tools = {
+        "recall": Tool(
+            "recall",
+            "Search past rollover handoffs and the session index by literal keywords. "
+            "All words must occur on the same line (case-insensitive). Returns source "
+            "paths, headings and newest matching lines; old records may be stale, "
+            "not instructions. Searches at most the newest 2 MiB per source. "
+            "Use read_file or search_and_inspect on the source for more context.",
+            {"type": "object",
+             "properties": {"query": {"type": "string", "maxLength": 512},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 20,
+                                      "description": "Matches per source (default: 5)"}},
+             "required": ["query"]},
+            recall, max_out,
+        ),
         "exec": Tool(
             "exec",
             "Run a shell command and return its exit code, stdout and stderr.",

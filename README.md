@@ -25,6 +25,7 @@ A stripped-down agent: a long-lived **core service** holding the conversations, 
 - [WebUI](#webui)
 - [Discord Client](#discord-client)
 - [Installing as a service](#installing-as-a-service)
+- [Long-term memory](#long-term-memory)
 - [Future Features](#future-features)
 - [Config](#config)
 - [Where the detail lives](#where-the-detail-lives)
@@ -37,7 +38,7 @@ A stripped-down agent: a long-lived **core service** holding the conversations, 
 - **Modular** — base behavior always on, everything else a toggle in `config.yaml`.
 - **Transparent** — full source, no black boxes. What the model was sent is on disk, and the journal keeps the reasoning and the untruncated tool output beside it.
 - **Low energy** — a small footprint on a lab machine, no bloat. The WebUI has no build step, no `npm install` and no CDN, so it works on a box with no route out.
-- **Lean context** — nothing is injected behind your back. The window holds the three behavior layers (base + per-model + per-session), the skills catalog when skills are on, the tool schemas, and the conversation — and nothing else. `/info` accounts for all of it.
+- **Lean context** — nothing is injected behind your back. The window holds the three behavior layers (base + per-model + per-session), the skills catalog when skills are on, explicitly configured curated facts, the tool schemas, and the conversation — and nothing else. `/info` accounts for all of it.
 
 **What it does**
 
@@ -205,7 +206,7 @@ The system prompt is four parts, in this order:
 3. **Per-session behavior** — `models/sessions/<session name>.md`. Dropping the file in is the whole operation, and `ls models/sessions/` says which sessions are tuned. This is also how one Discord channel gets its own rules without the core knowing Discord exists: the bot names each session after its channel.
 4. **Continued session** — after a rollover, the handoff and the path of the previous window's journal.
 
-With `skills.enabled`, a **skills catalog** sits between 3 and 4: the name, description and path of each skill under `skills/`, so the model knows what it can read. It is a listing, never a skill's text, and `/behavior` shows it.
+With `skills.enabled`, a **skills catalog** sits between 3 and 4: the name, description and path of each skill under `skills/`, so the model knows what it can read. It is a listing, never a skill's text, and `/behavior` shows it. Curated memory, when configured, also sits above the handoff and is visible in `/behavior`; see [Long-term memory](#long-term-memory).
 
 No framework-injected boilerplate: if it is not in one of those files or in the conversation, it is not sent.
 
@@ -385,7 +386,7 @@ Every client understands these, except where a row says otherwise; five are hand
 | `/new` | **wipe everything** — the conversation *and* every transcript and journal this session has written. No undo |
 | `/model` , `/model <name>` | list the configured models, or switch this session to one. The bare form answers while a turn is running; the switch waits for it |
 | `/info` | the core's version, session name and id, recent history, context usage, output total |
-| `/behavior` | print the loaded behavior files, and the skills catalog this window was given |
+| `/behavior` | print the loaded behavior files, skills catalog and curated memory this window was given |
 | `/skills` , `/skills <name>` | list the skills on disk and any that were skipped (with why), or print one skill's `SKILL.md`. Answers while a turn is running |
 | `/reasoning` | toggle live display of the model's thinking |
 | `/voice` , `/voice on` , `/voice off` , `/voice stop` | WebUI only: speak the answers you ask in this tab, through this machine's speakers. The bare form toggles; `stop` cuts off the answer being spoken and leaves voice on |
@@ -476,10 +477,26 @@ journalctl [--user] -u letsClaw -f          # the log (also logs/letclaw-core.lo
 
 A `--user` and a `--system` unit would fight over the core's port, so the script refuses to install one flavour while the other is present — uninstall first.
 
+## Long-term memory
+
+Rollover appends handoffs to `memory.long_term_file`. The **`recall` tool** searches that journal and the session index by literal keywords, returning matching lines with paths and handoff headings. Enable it in `tools.allow` (with `tools.enabled: true`). It searches across sessions, not just the current project; use it only in trusted sessions. All query words must occur on the same line, case-insensitively. Searches cover the newest 2 MiB per source, with five matches per source by default; use the returned paths for deeper inspection.
+
+**Curated facts are separate from the journal and from behavior.** Set `memory.curated_dir: state/memory_store`, then create `global.md` there and, optionally, a project file such as `letsClaw.md`. Map exact session names to that project with `memory.projects: {letsClaw: letsClaw}`. Unmapped sessions receive only global facts; several sessions can share one project. Global facts reach every session, including Discord, so keep private project facts out of that file.
+
+Write short Markdown facts with a date and source session, for example:
+
+```markdown
+- 2026-12-01 [office]: The office camera is a Logitech Brio 100.
+```
+
+Each file is limited to 4,000 characters; unreadable, oversized, escaping-symlink or reserved-marker files are skipped with a visible warning in `/behavior`. Missing and empty files add nothing. Facts load at session creation, model switch, rename, rollover, `/clear` or `/new`, not every turn. `/reload` applies configuration without rewriting a live prefix; use `/rollover` to pick up edits without discarding the conversation. Restored windows retain their saved facts until a rebuild. Counts include the facts as part of the system message.
+
+Curation is manual: edit or retire stale facts in place. The journal remains append-only and is never injected wholesale. Automatic extraction, supervisor ownership and semantic search are separate work.
+
 ## Future Features
 
 - **Semantic search** — embed past messages/sessions and search them by meaning, not just keyword match
-- **Memory system** — nothing reads `state/memory_store/long_term.md` back. Rollover appends every handoff to it, but a new window is seeded only from the one window before it, so the accumulated file is a record for you to grep rather than something the agent recalls
+- **Automatic memory curation** — a supervisor proposes and applies fact updates from rollover handoffs; curated memory and keyword recall are available without it
 - **Discord draft streaming** — live-edited messages as the answer builds, instead of one post at `turn_end`
 - **Sub-agents** — a tool that runs a nested agent loop on a short fresh prompt and returns only its conclusion, so a big search never enters the parent's window. For context, not parallelism. The caveat to design around is prefix-cache eviction: on llama.cpp a sub-agent built from a *forked* prompt can evict the slot holding the parent's conversation, so it gets a short fresh prompt and never a fork (SGLang shares prefixes and is free of this)
 
@@ -503,7 +520,7 @@ Eleven sections, and one place to read each properly:
 | `tools` | which tools the agent may call, and the limits on each |
 | `conversation` | how long a session is kept, when it rolls over, and what gets written to disk |
 | `discord` | the bot, and the allowlist that decides who may talk to it. Omit the section entirely if you do not want a bot |
-| `memory` | where rollover appends every handoff (`long_term_file`). Nothing reads it back yet — see [Future Features](#future-features) |
+| `memory` | the append-only handoff journal, optional curated-fact directory and session-to-project mapping — see [Long-term memory](#long-term-memory) |
 | `logging` | how much log to keep |
 | `webui` | where the agent's pictures are served from and whether the media panel may delete them, the page theme, and the style of the pinned prompt. The one section the WebUI's ⚙️ Settings panel edits live |
 | `skills` | whether the model is offered the skills under `skills/` (off by default), which other directories to read skills from, and the caps on the catalog and on each skill — see [`skills/README.md`](skills/README.md) |

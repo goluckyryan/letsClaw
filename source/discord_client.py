@@ -1436,7 +1436,8 @@ class ChannelBridge:
             base = event.get("base") or ""
             behavior = event.get("behavior") or ""
             per_session = event.get("session_behavior") or ""
-            if not (base or behavior or per_session):
+            if not (base or behavior or per_session or event.get("skills")
+                    or event.get("memory")):
                 return "_no behavior file loaded_"
             out = []
             if base:
@@ -1449,6 +1450,8 @@ class ChannelBridge:
                 out.append(f"**Session behavior**{where}\n{per_session}")
             if event.get("skills"):
                 out.append(f"**Skills catalog**\n{event['skills']}")
+            if event.get("memory"):
+                out.append(f"**Curated memory**\n{event['memory']}")
             return "\n\n".join(out)
         if "skill_list" in event:
             skills = event["skill_list"]

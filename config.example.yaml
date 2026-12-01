@@ -297,7 +297,7 @@ core:
 tools:
   enabled: true
   allow: [exec, read_file, write_file, list_dir, show_image, search_and_inspect,
-          inspect_file, inspect_symbol, edit_file, run_and_capture]
+          inspect_file, inspect_symbol, edit_file, run_and_capture, recall]
                               # anything not listed is denied. The search tools are
                               # read-only and run in parallel (tools.py:PARALLEL_SAFE);
                               # edit_file and run_and_capture have effects and run one
@@ -401,7 +401,18 @@ conversation:
 
 # Memory settings
 memory:
-  long_term_file: "state/memory_store/long_term.md"   # rollover handoffs are appended here
+  long_term_file: "state/memory_store/long_term.md"   # append-only handoffs; recall searches here
+  # Opt-in prompt read-back. Empty means off; setting a directory loads global.md
+  # plus the mapped project file, each at most 4000 characters (oversize skipped).
+  # Facts only, with date + source session; edit manually, no automatic curation.
+  # All sessions get global.md: put no private/project-only facts there.
+  # Reads happen at window rebuild, not each turn. /behavior shows loaded facts.
+  curated_dir: ""              # e.g. state/memory_store
+  projects: {}                 # exact session name -> project, e.g. {letsClaw: letsClaw}
+  # Project names: 1–64 ASCII letters, digits, underscores or dashes; not global.
+  # recall is separately gated by tools.enabled + tools.allow. It searches the
+  # handoff file and conversation.sessions_dir/index.jsonl, across ALL sessions.
+  # Literal words, all on the same line; newest 2 MiB per file, 5 hits each by default.
 
 # Logging
 # The writer's name is inserted before the suffix, so the core writes

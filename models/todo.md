@@ -12,9 +12,9 @@ names the Discord and sub-agent ideas.
 
 * **Semantic search** — embed past messages and sessions and search them by
   meaning rather than keyword.
-* **Memory read-back** — rollover writes `state/memory_store/long_term.md`,
-  but a new window is seeded only from its own predecessor, never from the
-  whole file.
+* **Automatic memory curation** — curated read-back and keyword `recall` are
+  implemented; supervisor-owned consolidation remains planned. Plan:
+  [`docs/memory-supervisor-plan.md`](../docs/memory-supervisor-plan.md).
 
 ## Improvements
 
