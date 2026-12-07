@@ -37,5 +37,5 @@ A long-lived core process (`source/server.py` + `source/core.py`) holds every co
 - **`config.yaml`** — gitignored; it holds the API key and the Discord bot token. Do not commit it or quote it.
 - **`tests/`** — gitignored, so a fresh clone has no test suite and nothing in these pages points into it. The checks that keep this documentation honest live there, which means they do not travel with a clone: a fork inherits the prose and none of the gates.
 - **[webcam-voice-plan.md](webcam-voice-plan.md)** — a plan, not a description of shipped code, and so not in the reading order above. It names functions, devices and files that do not exist yet, which is what a plan is for; the pages above describe only what exists. A plan becomes a doc section when the code it describes ships. Shorter items wait in `models/todo.md`.
-- **[memory-supervisor-plan.md](memory-supervisor-plan.md)** — the remaining supervisor and consolidation plan; curated read-back and keyword recall are described in the architecture and top-level README.
+- **[supervisor-plan.md](supervisor-plan.md)** — what is left of the supervisor: the event trigger, memory consolidation, and relieving an over-full session. Supervision itself, its tools and curated read-back are described in the architecture and top-level README.
 - **Open work** — `models/todo.md`.

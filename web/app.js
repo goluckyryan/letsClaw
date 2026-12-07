@@ -2071,6 +2071,13 @@ function showInfo(i) {
     (i.cache_hit_pct != null
       ? `💾 ${num(i.cache_hit_pct)}% of that served from the server's KV cache (${num(i.cached_total || 0)} tok)<br>`
       : '') +
+    // Only for the session that is one. Which tools a session holds is the
+    // whole restriction, so this line is the answer to "did my supervisor:
+    // config take?" — same branch as chat.py.
+    (i.supervisor
+      ? `🛰️ supervisor — this session can list, read, steer, task, stop and ` +
+        `re-model the others on this core, and writes the curated facts<br>`
+      : '') +
     (i.rollover.percent
       ? `🔄 rollover ${esc(i.rollover.mode)} at ${num(i.rollover.percent)}% (${num(i.rollover.trip)} tok)${rolloverCount(i.rollover)}<br>`
       : `🔄 rollover disabled (/rollover still works)${rolloverCount(i.rollover)}<br>`) +

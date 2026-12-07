@@ -14,7 +14,7 @@ Most confusion about token counts is really confusion about these words. They ar
 |---|---|
 | **history** | the list of messages **letsClaw** keeps on its own side: the system message, then every question, answer, tool call and tool result. It lives in the core's memory and on disk. It is the only part letsClaw can edit, trim or collapse. |
 | **prompt** | what is actually **sent to the model on one request**: the history, plus the tool schemas, rendered into one block of text. The model gets this and nothing else — it remembers nothing between requests. |
-| **tool schema** | the machine-readable description of one tool — its name, what it is for, and the arguments it takes. The model's menu. See the box below; there are ten of them here, costing **1,552 tokens** locally on every round that offers tools (more at the server — see the box below). |
+| **tool schema** | the machine-readable description of one tool — its name, what it is for, and the arguments it takes. The model's menu. See the box below; there are eleven shared ones, costing **1,751 tokens** locally on every round that offers tools (more at the server — see the box below), plus seven more that only a configured supervisor session carries. |
 | **window** | the model's hard ceiling on how big a prompt can be — `context_length` in `config.yaml`, per model entry; the clients call it `budget`. Here that means **100,000 tokens** on the default `qwen38-local` (262,144 on `qwen38-dgsSpark`). Fixed by the model, not by letsClaw. |
 | **used** | how much of the window the current prompt would take. This is what the `⚡` line and the WebUI gauge show as `used/budget`. |
 | **turn** | one question from you and the final answer back. |
@@ -66,26 +66,29 @@ A name, a description telling the model when to reach for it, and the arguments 
 
 **Why it is re-sent on every round:** the model has no built-in knowledge that `exec` exists; it was never trained on your tools. The only way it can call one is if that block is in front of it *right now*. Leave the schemas out of a request and the model is blind to its tools for that round — which is exactly what letsClaw does on purpose during a thinking-pad resume.
 
-What the ten cost:
+What the eleven cost:
 
 | tool | our count | of which `reason` |
 |---|---|---|
-| `exec` | 141 tok | 23 |
-| `read_file` | 88 tok | 23 |
-| `write_file` | 112 tok | 23 |
-| `list_dir` | 97 tok | 22 |
-| `show_image` | 132 tok | 23 |
-| `search_and_inspect` | 262 tok | 22 |
-| `inspect_file` | 183 tok | 23 |
-| `inspect_symbol` | 191 tok | 23 |
-| `edit_file` | 190 tok | 23 |
-| `run_and_capture` | 156 tok | 23 |
-| sum of the JSON | 1,552 tok | what letsClaw counts |
+| `recall` | 187 tok | 23 |
+| `exec` | 144 tok | 23 |
+| `read_file` | 90 tok | 23 |
+| `write_file` | 114 tok | 23 |
+| `list_dir` | 99 tok | 22 |
+| `show_image` | 134 tok | 23 |
+| `search_and_inspect` | 264 tok | 22 |
+| `inspect_file` | 185 tok | 23 |
+| `inspect_symbol` | 193 tok | 23 |
+| `edit_file` | 192 tok | 23 |
+| `run_and_capture` | 159 tok | 23 |
+| sum of the JSON | 1,751 tok | what letsClaw counts |
 | **what the server charges** | **not re-measured** | was 715 at 462 local, five tools |
 
-**`reason` is the other one worth watching.** Every tool carries it (`tools.py:REASON_KEY`) and no handler ever receives it: it exists so a client that will not show the command can still say why the call was made, which is what the Discord bot does with it. The field is four words of description and one `required` entry, and it still costs **228 tokens on every request of every tool-enabled session** — 1,324 → 1,552 — because it is paid once per tool, ten times over. Spelling out what a good reason looks like in the field itself would pay that fraction per tool again; `models/base.md` carries the sentence once instead. That is the whole lesson of this page in one field: the per-tool slot is the expensive place to explain anything, and the system message, sent once, is the cheap one.
+A session configured under `supervisor:` carries seven more on top — `sessions_list` 92, `session_read` 147, `session_steer` 121, `session_submit` 117, `session_stop` 91, `session_set_model` 138, `memory_edit` 200, **900 tokens** on their own, for a combined **2,650**. Note the arithmetic does not close by one: counted as a list the seven cost 900 and the whole set 2,650, so the block adds 899. `count_tools` counts a serialised array, and one separator differs between the two lists — which is why the combined figure is measured and never summed. They are built per supervisor name and counted separately (`SessionManager.tools_for`), which is one of the reasons a supervisor gets its own model entry: the shared block every other session sends is not inflated by tools only one of them may call.
 
-The server figure below has **not** been re-measured since. 715 was the charge when the local count was 462, for five tools; the re-render scales with the JSON, so at 1,552 local for ten tools expect roughly 2,350–2,450, but do not quote it until someone diffs `prompt_tokens` for real. Measured numbers and extrapolated ones do not go in the same table.
+**`reason` is the other one worth watching.** Every tool carries it (`tools.py:REASON_KEY`) and no handler ever receives it: it exists so a client that will not show the command can still say why the call was made, which is what the Discord bot does with it. The field is four words of description and one `required` entry, and it still costs **251 tokens on every request of every tool-enabled session** — 1,500 → 1,751 — because it is paid once per tool, eleven times over. Spelling out what a good reason looks like in the field itself would pay that fraction per tool again; `models/base.md` carries the sentence once instead. That is the whole lesson of this page in one field: the per-tool slot is the expensive place to explain anything, and the system message, sent once, is the cheap one.
+
+The server figure below has **not** been re-measured since. 715 was the charge when the local count was 462, for five tools; the re-render scales with the JSON, so at 1,751 local for eleven tools expect roughly 2,700–2,800, but do not quote it until someone diffs `prompt_tokens` for real. Measured numbers and extrapolated ones do not go in the same table.
 
 `show_image` is the one worth watching, because it is the newest schema and the only one not covered by the four-tool and five-tool figures below. It adds **121 tokens to every request of every tool-enabled session, forever** — measured by diffing `prompt_tokens` for the same prompt with and without it. That is why its description is one sentence: four tools cost 594 at the server, five cost 715 — both measured before `reason` existed — and the gap is paid on every round whether a picture is wanted or not. Drop it from `tools.allow` and you get those 121 back.
 

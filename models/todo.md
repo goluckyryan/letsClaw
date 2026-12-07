@@ -12,9 +12,11 @@ names the Discord and sub-agent ideas.
 
 * **Semantic search** — embed past messages and sessions and search them by
   meaning rather than keyword.
-* **Automatic memory curation** — curated read-back and keyword `recall` are
-  implemented; supervisor-owned consolidation remains planned. Plan:
-  [`docs/memory-supervisor-plan.md`](../docs/memory-supervisor-plan.md).
+* **Automatic memory curation** — a supervisor session, its seven tools and
+  curated read-back are implemented; what is missing is the trigger (nothing
+  hands it an event) and the judgement step that decides which fact is worth
+  adding. Plan:
+  [`docs/supervisor-plan.md`](../docs/supervisor-plan.md).
 
 ## Improvements
 

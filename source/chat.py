@@ -425,6 +425,13 @@ class Renderer:
             at_least = "" if i.get("input_exact", True) else "≥"
             self.line(f"  📥 Input: {at_least}{i['input_total']} tok sent in this session"
                       f"  (every round of every turn — the window is re-sent each time)")
+        if i.get("supervisor"):
+            # Only for the session that is one, and only that: which tools it
+            # has is the answer, and sessions_list is what it can call.
+            self.line("  🛰️  Supervisor: the other sessions on this core are "
+                      "readable and steerable (sessions_list, session_read, "
+                      "session_steer, session_submit, session_stop, "
+                      "session_set_model, memory_edit)")
         if (hit := i.get("cache_hit_pct")) is not None:
             self.line(f"  💾 Cache: {hit}% of that input served from the server's "
                       f"KV cache ({i.get('cached_total', 0)} tok)")

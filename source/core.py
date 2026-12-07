@@ -36,6 +36,7 @@ import paths
 import memory
 import session as store
 import skills as skilllib
+import supervisor
 import voice
 from llm_engine import ChatResult, RoundInterrupted, TOOL_CLOSE, TOOL_OPEN
 from ssh_forward import SSHForwardManager
@@ -998,6 +999,18 @@ class Session:
         """
         return self._last_used if self._last_used is not None else self.estimate()
 
+    def measured(self):
+        """The server's figure for this window, or None if there is none.
+
+        The cheap half of `used_now()`. That fallback re-counts every message
+        in the window, which is around 100 ms on a full one — nothing to notice
+        once per turn, and a stall of every other session's token stream if it
+        is done on the event loop per row of a listing. A caller that has to
+        stay off the loop asks this, and estimates for the sessions that have
+        no measurement.
+        """
+        return self._last_used
+
     def _configured_rollover_pct(self):
         """What the config says this session's rollover threshold should be.
 
@@ -1327,6 +1340,15 @@ class Session:
     def journal_blocks(self):
         """How many blocks have reached this segment. 0 when there is none."""
         return self._journal.blocks if self._journal else 0
+
+    def journal_path(self):
+        """Where this window's full record is being written, or None.
+
+        `journal_ok` is the test, not `self._journal is not None`: a segment
+        closed by a failed write is no longer the file the session is recording
+        to, and pointing a reader at it would promise the rest of the turn.
+        """
+        return self._journal.path if self.journal_ok() else None
 
     async def close_journal(self):
         """End the current segment. Returns its path, or None if it is empty."""
@@ -3391,6 +3413,14 @@ class Session:
                 # the page must obey — the core's config owns those numbers.
                 # Not on /health: that one is unauthenticated.
                 "voice": voice.info(self.config),
+                # Whether this session is a supervisor, answered from its own
+                # tool set rather than from the config: the tools are the
+                # enforcement, so a session that holds `sessions_list` *is* one,
+                # and one whose name is configured but whose tools were built
+                # before the section existed is not. This is the answer to "did
+                # my `supervisor:` line take?", which otherwise costs a turn to
+                # ask. See SessionManager.tools_for.
+                "supervisor": any(t.name == "sessions_list" for t in self.tools),
                 # Since the session was created, surviving /clear and restarts.
                 "output_total": self.total_output,
                 # The bill, as opposed to the gauge. input_total counts every
@@ -3579,20 +3609,9 @@ class Session:
                 return {"ok": True, "files": files, "bytes": freed}
             if name == "model":
                 # A bare /model was answered above the busy guard, so there is
-                # a name here and this is a switch.
-                target = args.strip()
-                try:
-                    # force=True: this is a person asking for the model now.
-                    # A failure cached seconds ago must not answer for the
-                    # network, or "/model x" after a path comes back would
-                    # keep reporting it down until the cooldown expired.
-                    await self.use_model(target, force=True)
-                except ValueError as e:
-                    return {"ok": False, "error": str(e)}
-                self.emit(ev("session_state", what="model", model=self.model_name,
-                             budget=self.budget))
-                await self.persist()
-                return {"ok": True, "model": self.model_name, "budget": self.budget}
+                # a name here and this is a switch. The locked body: command()
+                # holds self.lock, and asyncio.Lock is not reentrant.
+                return await self._switch_model_locked(args.strip())
             if name == "digest":
                 choice = args.strip().lower()
                 if choice in ("off", "collapse"):
@@ -3622,6 +3641,41 @@ class Session:
                                  "/digest expand [all] "
                                  "(or bare /digest to report the mode)"}
         return {"ok": False, "error": f"unknown command: /{name}"}
+
+    async def switch_model(self, target):
+        """Move this session onto `target`, guarding and persisting the move.
+
+        The one guarded path onto a model, for callers that are NOT already
+        inside this session's turn lock — which is what a supervisor tool is.
+        `/model` takes the lock itself and calls `_switch_model_locked`.
+
+        The busy guard, the lock, the `force=True`, the `session_state`
+        broadcast and the `persist()` all belong together: a caller that
+        reached for `use_model` directly would swap the engine under a turn
+        that was mid-round, and tell no client that the model had moved.
+
+        Returns the command-reply shape — `{ok, model, budget}` or
+        `{ok: False, error}` — so a tool can read the same fields a client does.
+        """
+        if self.busy:
+            return {"ok": False, "error": "a turn is running in this session"}
+        async with self.lock:
+            return await self._switch_model_locked(target)
+
+    async def _switch_model_locked(self, target):
+        """The body of a model switch. Caller holds self.lock and has refused
+        a busy session — asyncio.Lock is not reentrant, so this must not check
+        either itself. `force=True`: a person or their supervisor asked for this
+        model now, and a failure cached seconds ago must not answer for the
+        network. See switch_model."""
+        try:
+            await self.use_model(target, force=True)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        self.emit(ev("session_state", what="model", model=self.model_name,
+                     budget=self.budget))
+        await self.persist()
+        return {"ok": True, "model": self.model_name, "budget": self.budget}
 
     async def use_model(self, model_name=None, force=False):
         """Point this session at a model, keeping the conversation.
@@ -3747,6 +3801,15 @@ class SessionManager:
                                   memory_config=config)
         self._schemas = [t.spec for t in self._tools]
         self._tools_tok = count_tools(self._schemas)
+        from tools import DEFAULT_MAX_OUTPUT     # local, as build_tools is
+        self._tools_max = configlib.int_or(
+            tools_cfg.get("max_output_chars", DEFAULT_MAX_OUTPUT), DEFAULT_MAX_OUTPUT)
+        # Which sessions may see and steer the others, what they run on, and how
+        # much writing they have left. tools_for() is the only thing that makes
+        # that real: the supervisor tools are simply absent from every other
+        # session's list, so a model that invents the call gets "tool is not
+        # enabled".
+        self.supervisor = supervisor.State(config)
 
     async def engine_for(self, model_name=None, force=False):
         name = model_name or self.config.get("models", {}).get("default_model")
@@ -3781,6 +3844,33 @@ class SessionManager:
             if name not in self._engines:
                 self._engines[name] = configlib.build_engine(self.config, name, forward=fwd)
             return self._engines[name]
+
+    def tools_for(self, name):
+        """The tool list, schemas and their token cost for one session name.
+
+        A supervisor gets the shared set plus its own tools; everyone else gets
+        exactly the shared set, which is the enforcement: `run_tools` resolves a
+        call against the session's own list, so a name that is not there is
+        answered "tool is not enabled" no matter what the model wrote.
+
+        Built per supervisor and cached, because each supervisor tool set is
+        bound to one session name (the write budget is that session's) and the
+        schemas differ from the shared block, so their token cost differs too.
+        `tools.enabled: false` is the global off switch and it includes these: a
+        session with no tool layer should not grow one because somebody's name
+        appears under `supervisor:`.
+        """
+        if not (name in self.supervisor.names
+                and (self.config.get("tools") or {}).get("enabled")):
+            return self._tools, self._schemas, self._tools_tok
+        cached = self.supervisor._tools.get(name)
+        if cached is None:
+            extra = supervisor.build_supervisor_tools(self, name, self._tools_max)
+            tools = list(self._tools) + extra
+            schemas = [t.spec for t in tools]
+            cached = (tools, schemas, count_tools(schemas))
+            self.supervisor._tools[name] = cached
+        return cached
 
     def retire_engine(self, engine):
         """Note an engine a session has stopped using, to be closed later.
@@ -3934,10 +4024,16 @@ class SessionManager:
                 return s
             s = Session(name, self, self.config)
             s.session_id = await self._new_session_id()
-            s.tools = self._tools
-            s.schemas = self._schemas
-            s.tools_tok = self._tools_tok
-            await s.use_model(model)
+            s.tools, s.schemas, s.tools_tok = self.tools_for(name)
+            # A supervisor's configured model, unless the attach named one: a
+            # person passing ?model= is asking for that model right now, and
+            # that outranks a default. Applied at creation only — restore()
+            # honours the model a session was last on, so a /model choice
+            # survives a restart, and a supervisor added to an existing session
+            # keeps its model until it is moved with /model.
+            await s.use_model(model
+                              or (self.supervisor.model
+                                  if self.supervisor.is_supervisor(name) else None))
             # Registered in the dict last, and only once it is fully built: a
             # half-initialised session must never be visible under its name.
             self.sessions[name] = s
@@ -4111,12 +4207,15 @@ class SessionManager:
                 or behavior.DEFAULT_BASE_FILE)
             tools_cfg = fresh.get("tools") or {}
             workdir = tools_cfg.get("workdir") or str(paths.REPO_ROOT)
-            from tools import build_tools
+            from tools import DEFAULT_MAX_OUTPUT, build_tools
             new_tools_list = build_tools(tools_cfg, workdir=workdir,
                                          files_dir=paths.files_root(fresh),
                                          memory_config=fresh)
             new_schemas = [t.spec for t in new_tools_list]
             new_tools_tok = count_tools(new_schemas)
+            new_tools_max = configlib.int_or(
+                tools_cfg.get("max_output_chars", DEFAULT_MAX_OUTPUT),
+                DEFAULT_MAX_OUTPUT)
         # TypeError/AttributeError/KeyError alongside the rest: a half-finished
         # edit does not only mangle values, it mangles shapes. `tools:` left
         # with nothing under it is None, `conversation:` typed as a list is a
@@ -4176,6 +4275,12 @@ class SessionManager:
         self._tools = new_tools_list
         self._schemas = new_schemas
         self._tools_tok = new_tools_tok
+        self._tools_max = new_tools_max
+        # Re-read the supervisor block. The cached per-name tool sets are
+        # dropped (the shared set they were built on has just moved), but the
+        # spent writes are kept: a /reload must not refill an allowance a
+        # runaway supervisor has already burned through.
+        self.supervisor.configure(fresh)
         if self._skills_text is not None:
             self._skills_text = skills_text
 
@@ -4207,9 +4312,12 @@ class SessionManager:
         # otherwise create a session that is handed a blob built before it existed.
         for sess in list(self.sessions.values()):
             entry = engines.get(sess.model_name)
+            # Per session, not the shared block: a supervisor's schemas carry
+            # its extra tools, and its token cost differs from everyone else's.
+            tools, schemas, tools_tok = self.tools_for(sess.name)
             blob = {
-                "tools": self._tools, "schemas": self._schemas,
-                "tools_tok": self._tools_tok, "scalars": scalars,
+                "tools": tools, "schemas": schemas,
+                "tools_tok": tools_tok, "scalars": scalars,
                 "changed": changed,
                 # A model dropped from the config: the session keeps the engine it
                 # has, which still works. Moving a live conversation onto a
@@ -4360,9 +4468,7 @@ class SessionManager:
             if name in self.sessions:
                 continue
             s = Session(name, self, self.config)
-            s.tools = self._tools
-            s.schemas = self._schemas
-            s.tools_tok = self._tools_tok
+            s.tools, s.schemas, s.tools_tok = self.tools_for(name)
             try:
                 await s.use_model(payload.get("model"))
             except (ValueError, KeyError) as e:
@@ -4441,6 +4547,15 @@ class SessionManager:
         del self.sessions[old]
         s.name = new
         self.sessions[new] = s
+        # The tool set is keyed by name, so a rename moves it: onto the
+        # supervisor tools if the new name is configured as one, off them if the
+        # old name was. Idle by the guard above, so swapping is safe here.
+        # The measurement goes with the old block, as apply_config's does: the
+        # schemas ride in every request, and this prompt now carries another set.
+        new_tools, new_schemas, new_tools_tok = self.tools_for(new)
+        if new_schemas != s.schemas:
+            s._last_used = None
+        s.tools, s.schemas, s.tools_tok = new_tools, new_schemas, new_tools_tok
         # Emitted after the rename, so emit() stamps it with the new name — that
         # stamp is what tells an attached client where it now is. Nobody is
         # disconnected: same session object, same socket, same scrollback.

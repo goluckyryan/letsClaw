@@ -43,7 +43,8 @@ DEFAULT_MAX_OUTPUT = 8000
 # different name. A new read-only tool earns a name here; the loop in core.py
 # never decides for itself.
 PARALLEL_SAFE = frozenset({"read_file", "list_dir", "search_and_inspect",
-                           "inspect_file", "inspect_symbol", "recall"})
+                           "inspect_file", "inspect_symbol", "recall",
+                           "sessions_list", "session_read"})
 
 # Every tool takes this, and no handler ever sees it: it is there so a client
 # can say what the agent is doing while it does it. The Discord bridge is the

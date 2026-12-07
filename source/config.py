@@ -40,7 +40,8 @@ DEFAULT_ANSWER_TIME_RESERVE = 120
 # config.example.yaml shows, and no others. test_config_load.py pins the two
 # lists against each other, so a section added to one and not the other fails.
 SECTION_KEYS = ("behavior", "models", "core", "tools", "conversation",
-                "memory", "logging", "webui", "discord", "voice", "skills")
+                "memory", "logging", "webui", "discord", "voice", "skills",
+                "supervisor")
 
 
 def _normalize(cfg):

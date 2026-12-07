@@ -26,6 +26,7 @@ A stripped-down agent: a long-lived **core service** holding the conversations, 
 - [Discord Client](#discord-client)
 - [Installing as a service](#installing-as-a-service)
 - [Long-term memory](#long-term-memory)
+- [The supervisor session](#the-supervisor-session)
 - [Future Features](#future-features)
 - [Config](#config)
 - [Where the detail lives](#where-the-detail-lives)
@@ -240,7 +241,7 @@ graph TD
     C --> G
 ```
 
-Built-in tools: `exec` (shell), `read_file`, `write_file`, `list_dir`, `show_image`, `search_and_inspect`, `inspect_file`, `inspect_symbol`, `edit_file`, `run_and_capture`. Every result is clipped so one call cannot blow up the window, and `exec` runs in `tools.workdir` under a timeout — the keys and their defaults are in [`config.example.yaml`](config.example.yaml).
+Built-in tools: `exec` (shell), `read_file`, `write_file`, `list_dir`, `show_image`, `search_and_inspect`, `inspect_file`, `inspect_symbol`, `edit_file`, `run_and_capture`. Every result is clipped so one call cannot blow up the window, and `exec` runs in `tools.workdir` under a timeout — the keys and their defaults are in [`config.example.yaml`](config.example.yaml). Six more exist only for the session names under `supervisor:` — see [The supervisor session](#the-supervisor-session).
 
 The loop is capped by **room, not a round count**: before each round the core checks that the free window still holds enough for one clipped tool result and the message carrying it. Below that the task has outgrown the window, not finished, so the core makes one last call with no tool schemas asking for a **partial answer** — a progress note: what was done and found, what is left, the exact next step. The session then rolls over without asking (whatever `rollover_mode` says), and a continuation turn picks the task up from the handoff, up to `conversation.max_continuations` in a row (default 10). When it will not continue — the limit is reached, the window could not be archived, or even the fresh window has no room for a tool round — the turn ends on the partial answer and a notice says why; `continue` carries on by hand. The same ending applies one level down: when a tool round's reasoning is cut off, the core resumes it on the thinking pad, and if the pad then reaches the context wall (it had to be checkpointed, or no longer fit) the window has room for a tool round but not for the thinking the next step needs. That pad closes on the same partial answer, with no tool schemas, and rolls over and continues the same way — it used to close on a forced conclusion, which ended the task below the rollover trip with nothing to pick it up. A session with no tools enabled has no tool round to run out of room for, and that last call is its final answer. The other wall is time. Why a count of rounds is not a limit the machine actually has, and what the check is derived from: [`docs/reasoning.md`](docs/reasoning.md#can-a-tool-run-while-the-pad-is-open).
 
@@ -491,12 +492,49 @@ Write short Markdown facts with a date and source session, for example:
 
 Each file is limited to 4,000 characters; unreadable, oversized, escaping-symlink or reserved-marker files are skipped with a visible warning in `/behavior`. Missing and empty files add nothing. Facts load at session creation, model switch, rename, rollover, `/clear` or `/new`, not every turn. `/reload` applies configuration without rewriting a live prefix; use `/rollover` to pick up edits without discarding the conversation. Restored windows retain their saved facts until a rebuild. Counts include the facts as part of the system message.
 
-Curation is manual: edit or retire stale facts in place. The journal remains append-only and is never injected wholesale. Automatic extraction, supervisor ownership and semantic search are separate work.
+Curation is manual unless a supervisor session is configured: edit or retire stale facts in place. The journal remains append-only and is never injected wholesale. Automatic extraction at rollover and semantic search are separate work.
+
+## The supervisor session
+
+One session can be given tools to see — and optionally steer — every other session on the core. It is otherwise an ordinary session: its own conversation, its own model, its own behavior file, driven from the WebUI or the terminal like any other.
+
+```yaml
+supervisor:
+  sessions: [supervisor]      # exact session names
+  model: qwen38-flash-spark0  # what those sessions start on
+  writes_per_hour: 20
+```
+
+Attach to that name (`./terminalUI.sh -s supervisor`, or open it in the WebUI) and it has seven tools no other session can call:
+
+| tool | what it does |
+|---|---|
+| `sessions_list` | every session: model, busy or idle, turn, and how full its window is as the server last measured it |
+| `session_read` | one session's state, the handoff it carries, its recent messages, and its journal path |
+| `session_steer` | queue a correction into a session's running turn |
+| `session_submit` | start a turn in an idle session |
+| `session_stop` | cancel a session's running turn |
+| `session_set_model` | put an idle session on another configured model, keeping its conversation |
+| `memory_edit` | list, add, update or retire curated facts |
+
+**The restriction is the tool set, not the prompt.** These seven are built only for the configured names; every other session's tool list simply does not contain them, so a model that invents the call is answered `tool 'session_stop' is not enabled`. Nothing has to be told to behave.
+
+What follows from that shape:
+
+- **A supervisor runs on its own model.** A different model is a different engine and a different server-side prefix-cache slot, so watching the others cannot evict their caches. The local llama.cpp server shares one slot, which is why one model per supervisor is worth configuring rather than leaving it on the default.
+- **Its writes are budgeted.** `session_steer`, `session_submit`, `session_stop`, `session_set_model` and `memory_edit` each take one slot from a sliding hour (`writes_per_hour`). Reads are free, so watching costs nothing. A supervisor whose model has gone circular can do at most `writes_per_hour` damage per hour, and after that it reads a refusal telling it to report instead.
+- **What it sends is marked.** A submitted task arrives as `[supervisor:<name>] <text>` with `origin=supervisor:<name>`, and a steer carries the same prefix — so the receiving session, its journal and any human watching can see it did not come from a person.
+- **It cannot act on itself.** Self-steer, self-submit, self-stop and self re-modelling are refused: its own turn is the one running, so those calls could only ever corrupt or cancel the answer in progress. `/stop` from a client remains the way to cut it, and `/model` remains the way to move itself.
+- **A model it chooses survives a restart.** `session_set_model` goes through the same path `/model` does — `Session.switch_model`, which holds the turn lock, recomputes the window and the behavior layers, tells every attached client, and persists — so the session wakes on the new model after a restart rather than drifting back. It refuses a busy target: moving a model under a round in flight is a different question from moving a queued session, and this tool does not answer it.
+- **It sees this core only.** Sessions on another machine's core are out of reach.
+- **Nothing polls.** It runs when you send it something. Event-driven review — turn end, rollover, a stuck turn — is not built.
+
+`memory_edit` is the supervisor's half of [Long-term memory](#long-term-memory): it is the only writer of the curated files, and it addresses a fact by its `## ` heading. It refuses a file that would grow past the 4,000-character injection limit rather than writing facts no session would ever read. The journal stays append-only: no tool rewrites it.
 
 ## Future Features
 
 - **Semantic search** — embed past messages/sessions and search them by meaning, not just keyword match
-- **Automatic memory curation** — a supervisor proposes and applies fact updates from rollover handoffs; curated memory and keyword recall are available without it
+- **Automatic memory curation** — a supervisor reviews rollover handoffs on its own initiative and updates the curated facts. A supervisor that does this when asked, and the curated memory itself, are both available today; what is missing is the trigger, since nothing hands it an event to react to
 - **Discord draft streaming** — live-edited messages as the answer builds, instead of one post at `turn_end`
 - **Sub-agents** — a tool that runs a nested agent loop on a short fresh prompt and returns only its conclusion, so a big search never enters the parent's window. For context, not parallelism. The caveat to design around is prefix-cache eviction: on llama.cpp a sub-agent built from a *forked* prompt can evict the slot holding the parent's conversation, so it gets a short fresh prompt and never a fork (SGLang shares prefixes and is free of this)
 
@@ -510,7 +548,7 @@ cp config.example.yaml config.yaml     # config.yaml is gitignored — it holds 
 
 **[`config.example.yaml`](config.example.yaml) is the reference.** Every key is there inline with its default and what a change costs, and it is a template rather than a manual page, so it cannot go stale the way a list of keys can. Read it beside the reload table under [The Core](#the-core): the table says *which tier* a key is in, the file says *what the key does*.
 
-Eleven sections, and one place to read each properly:
+Twelve sections, and one place to read each properly:
 
 | section | what it is for |
 |---|---|
@@ -525,6 +563,7 @@ Eleven sections, and one place to read each properly:
 | `webui` | where the agent's pictures are served from and whether the media panel may delete them, the page theme, and the style of the pinned prompt. The one section the WebUI's ⚙️ Settings panel edits live |
 | `skills` | whether the model is offered the skills under `skills/` (off by default), which other directories to read skills from, and the caps on the catalog and on each skill — see [`skills/README.md`](skills/README.md) |
 | `voice` | the WebUI's spoken answers: the piper voice file, the caps on each request, and whether answers are rewritten into a spoken script first. Optional — omit it and the defaults apply |
+| `supervisor` | which sessions may see and steer the others, and the model they run on — see [The supervisor session](#the-supervisor-session) |
 
 Two of them are worth more than a skim, because getting them wrong costs something other than a feature:
 

@@ -414,6 +414,30 @@ memory:
   # handoff file and conversation.sessions_dir/index.jsonl, across ALL sessions.
   # Literal words, all on the same line; newest 2 MiB per file, 5 hits each by default.
 
+# Supervisor
+# One ordinary session that can also see — and optionally steer — the others.
+# The tools below exist ONLY for the names listed here: every other session's
+# tool set simply lacks them, so a model that invents the call is answered
+# "tool is not enabled". That is the enforcement; no prompt text is needed.
+#   sessions_list  — every session: model, busy/idle, turn, window fill
+#   session_read   — one session's state, handoff and recent messages
+#   session_steer  — queue a correction into a running turn
+#   session_submit — start a turn in an idle session, as origin=supervisor:<name>
+#   session_stop   — cancel another session's running turn
+#   session_set_model — put an idle session on another configured model
+#   memory_edit    — list, add, update or retire curated facts (see memory:)
+# The two reads cost nothing; the other five spend from writes_per_hour.
+# Give it its own model: a different model means a different engine and a
+# different server-side prefix-cache slot, so it cannot evict the cache of the
+# sessions it watches (the local llama.cpp server has one slot set to share).
+supervisor:
+  sessions: []             # exact session names, e.g. [supervisor]
+  model: ""                # the model those sessions start on; "" = models.default_model
+                           # (an existing session keeps its own model until /model or
+                           #  session_set_model moves it)
+  writes_per_hour: 20      # ceiling on steer / submit / stop / set_model / memory_edit
+                           # per supervisor per hour
+
 # Logging
 # The writer's name is inserted before the suffix, so the core writes
 # logs/letclaw-core.log and the Discord bot logs/letclaw-discord.log. They are

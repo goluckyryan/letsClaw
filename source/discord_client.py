@@ -1559,6 +1559,12 @@ def _format_info(info, where=None):
     if info.get("cache_hit_pct") is not None:
         lines.append(f"💾 {info['cache_hit_pct']}% of that served from the "
                      f"server's KV cache ({info.get('cached_total', 0)} tok)")
+    # Only for a session that holds the supervisor tools — the same branch as
+    # chat.py and app.js. A channel mapped (`/session`) onto a supervisor name
+    # inherits those tools, so the line has to be able to appear here.
+    if info.get("supervisor"):
+        lines.append("🛰️ supervisor — can list, read, steer, task, stop and "
+                     "re-model the other sessions on this core")
     if roll.get("percent"):
         lines.append(f"🔄 rollover {roll.get('mode')} at {roll['percent']}% "
                      f"({roll.get('trip')} tok) · {roll.get('count') or 0} so far")

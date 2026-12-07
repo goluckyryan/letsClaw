@@ -28,6 +28,7 @@ graph TD
         TokenCounter[Token Counter\ntoken_counter.py\nper-message stats]
         ThinkingUI[Thinking indicator\nui.py\nlive spinner + TTFT]
         Tools[Tool executor\ntools.py\nexec / read / write / list]
+        Sup[Supervisor tools\nsupervisor.py\nsessions_list / read / steer\nsubmit / stop / set_model\nmemory_edit]
         Roll[Session rollover\nsession.py\narchive + handoff]
     end
 
@@ -42,6 +43,7 @@ graph TD
     Disc -->|WebSocket| Sessions2
     Sessions2 --> Cmds
     Sessions2 --> Tools
+    Sessions2 -->|named session only| Sup
     Sessions2 --> Roll
     Sessions2 --> Live
     Roll --> Sessions
@@ -84,28 +86,29 @@ Two names in that node are not core commands: `/session` lives in the clients �
 
 | file | lines | owns |
 |---|---|---|
-| `source/core.py` | 4612 | **the engine.** `Session` (one conversation), `SessionManager` (all of them), config reload, rollover, the thinking pad, commands |
+| `source/core.py` | 4727 | **the engine.** `Session` (one conversation), `SessionManager` (all of them), config reload, rollover, the thinking pad, commands |
 | `source/memory.py` | 108 | **long-term read-back.** Bounded curated facts and keyword recall of handoffs and the session index |
 | `source/session.py` | 891 | **the disk layer.** Live store, archives, the journal, the handoff summariser, the id registry |
 | `source/server.py` | 1376 | **the transport.** aiohttp routes, the WebSocket handler, the Host and Origin guards, auth, backpressure |
 | `source/llm_engine.py` | 1170 | **the model.** Two transports (`chat` and `raw`), streaming, tool-call parsing, resume |
-| `source/config.py` | 602 | **config.yaml → engines.** Loading, the webui presentation keys, number coercion, `build_all_engines` (which doubles as the validator), and the reload diff. Touches no `Session`, which is why it is not in `core`. `build_engine()` passes the constructor the transport and the generation options it forwards (`base_url`, `api_key`, `provider_name`, `timeout`, `temperature`, `max_tokens`, `top_p`), then assigns the eight **policy** attributes onto the instance: `context_length`, `max_output`, `turn_timeout`, `reasoning`, `answer_time_reserve`, `max_pad_compactions`, `resume_mode`, `reasoning_effort`. The split is deliberate and easy to get wrong: `LLMEngine.__init__` takes `**kwargs` straight into `extra_params`, which `get_model_params()` forwards to `chat.completions.create()`, so a policy key handed to the constructor is sent to the server as a generation option instead of configuring the session — and is silently accepted. That is where a ninth belongs. Grepping `llm_engine.py` for `max_pad_compactions` finds nothing, because the name is only ever assigned from outside |
+| `source/config.py` | 603 | **config.yaml → engines.** Loading, the webui presentation keys, number coercion, `build_all_engines` (which doubles as the validator), and the reload diff. Touches no `Session`, which is why it is not in `core`. `build_engine()` passes the constructor the transport and the generation options it forwards (`base_url`, `api_key`, `provider_name`, `timeout`, `temperature`, `max_tokens`, `top_p`), then assigns the eight **policy** attributes onto the instance: `context_length`, `max_output`, `turn_timeout`, `reasoning`, `answer_time_reserve`, `max_pad_compactions`, `resume_mode`, `reasoning_effort`. The split is deliberate and easy to get wrong: `LLMEngine.__init__` takes `**kwargs` straight into `extra_params`, which `get_model_params()` forwards to `chat.completions.create()`, so a policy key handed to the constructor is sent to the server as a generation option instead of configuring the session — and is silently accepted. That is where a ninth belongs. Grepping `llm_engine.py` for `max_pad_compactions` finds nothing, because the name is only ever assigned from outside |
 | `source/behavior.py` | 359 | **the behavior layers.** `BehaviorStore`, the read-through cache behind a lock, and the three directives extracted out of `base.md` |
 | `source/skills.py` | 295 | **the skills catalog.** `SkillCatalog` scans the `skills.dirs` roots, parses each `SKILL.md`'s frontmatter, and renders the catalog block within `skills.max_catalog_tokens`. Synchronous and pure — no asyncio, no session — so the core calls it through `asyncio.to_thread`. See [Skills](#skills-a-catalog-never-a-body) |
 | `source/config_edit.py` | 289 | rewriting the `webui:` block of `config.yaml` **as text**, so the file's comments survive a save |
 | `source/ssh_forward.py` | 816 | **model servers over ssh.** One supervised `ssh -N -L` child per model entry that names an `ssh_forward`, on a port the core picks itself |
-| `source/tools.py` | 976 | `exec`, `read_file`, `write_file`, `list_dir`, `show_image`, the search and edit tools, … and their JSON schemas |
+| `source/tools.py` | 977 | `exec`, `read_file`, `write_file`, `list_dir`, `show_image`, the search and edit tools, … and their JSON schemas |
 | `source/logging_setup.py` | 107 | one rotating log file **per writer** (`letclaw-core.log`, `letclaw-discord.log`), because two processes sharing one file cannot rotate it safely |
+| `source/supervisor.py` | 536 | **supervision.** The `supervisor:` section, its per-name write budget, and the seven tools that exist only for the configured session names |
 | `source/voice.py` | 218 | **the WebUI's voice.** The `voice:` section read and floored per request, whether the core can speak (and why not, for `/info`), and piper synthesis, loaded only on first use. Behind `POST /speak`; the spoken-script rewrite behind `POST /narrate` is `build_spoken_script` in `session.py`, and the cleaner and chunker are JavaScript in `app.js` |
 | `source/token_counter.py` | 220 | counts with tiktoken's `cl100k_base`, cached under `state/tiktoken/` so it is fetched once ever rather than once per reboot; degrades loudly to 4-chars-per-token if the vocab cannot be loaded at all |
 | `source/paths.py` | 151 | `REPO_ROOT` and `resolve()` — [principle 15](design-principles.md#15-one-definition-of-where-the-repo-is) |
 | `source/version.py` | 25 | `__version__` — the release number, and the only place it lives. Separate from `PROTOCOL_VERSION` in `core.py`: that says whether a client can talk to the core at all, this says which build is running. **Every commit bumps it**, because several agents commit to this tree and a number that moves on judgement of "worth a bump?" stops moving |
 | `source/chunker.py` | 307 | fence-aware message splitting; separate so it tests without `discord.py` |
-| `source/chat.py` | 902 | the terminal client |
+| `source/chat.py` | 908 | the terminal client |
 | `source/ui.py` | 86 | the terminal client's spinner and TTFT line |
-| `source/discord_client.py` | 2642 | the Discord client |
+| `source/discord_client.py` | 2648 | the Discord client |
 | `source/discord_probe.py` | 49 | **"should the bot be started?", answered once.** `serve.sh` and `install.sh` both run it and read the verdict off the exit code, because the answer depends on the config, the token and the core's URL and one copy of that logic cannot disagree with itself |
-| `web/` | 3418 (`app.js`) | the browser client (`index.html`, `app.js`, `style.css`) — vanilla JS, no build step |
+| `web/` | 3426 (`app.js`) | the browser client (`index.html`, `app.js`, `style.css`) — vanilla JS, no build step |
 
 These are `wc -l`, not estimates. The column is only worth having while it is exact: a `~` in front of every figure lets it be wrong by a third without failing anything, so if you would rather not maintain it, drop the column rather than soften the numbers again.
 
@@ -267,6 +270,42 @@ Rollover is evaluated only after the tool loop has fully drained, so no `tool_ca
 
 Two costs a new tool pays silently. Blocking work must go off the event loop ([principle 14](design-principles.md#14-the-core-is-shared-so-nothing-may-block-it)), and its schema is counted into the prompt budget once per core (`SessionManager.__init__`, not per session) but spent on every round of every session that has tools — `show_image`, one sentence and two parameters, is worth 121 tokens per request ([tokens.md](tokens.md)).
 
+**The shared set is not the only set.** `SessionManager.tools_for(name)` resolves a session's tools by name, and it is the one place a session's `tools`/`schemas`/`tools_tok` come from — creation, restore, rename and the reload blob all ask it. Everyone gets the shared list; a name under `supervisor:` gets that list plus seven more, cached per name because each supervisor's set is bound to its own write budget. `run_tools` resolves a call against the calling session's own list, so a tool absent from it is answered `tool '…' is not enabled`. That is what makes a restriction real here: nothing has to be told to behave.
+
+---
+
+## Supervisor
+
+`source/supervisor.py`. One session that can see — and optionally steer — the others on this core. It is an ordinary session in every other respect: its own history, model, behavior file and clients.
+
+**Why it needs no new transport.** One process holds every conversation in `SessionManager.sessions`, so "what is that session doing" is a dict lookup inside a tool handler, not a second socket. The tools call the same methods the WebSocket handler calls — `add_steering`, `start_turn`, `stop_turn` — so the busy guard, the turn lock and the event stream a supervisor drives are the ones a person drives.
+
+| tool | effect | notes |
+|---|---|---|
+| `sessions_list` | none | one line per session: model, busy/idle, turn, message count, window fill, clients |
+| `session_read` | none | state line, the carryover it holds, up to 20 recent messages (clipped), and its journal path |
+| `session_steer` | history | `add_steering`, refused when the target is idle |
+| `session_submit` | a new turn | `start_turn`, refused when the target is busy or a restart is armed |
+| `session_stop` | a cancelled turn | `stop_turn`, charged only when a turn was actually running |
+| `session_set_model` | a different engine | `Session.switch_model`, refused while the target is busy or already there |
+| `memory_edit` | a curated file | lists on target alone; otherwise add / update / retire one fact by its `## ` heading |
+
+Three properties hold it in place:
+
+- **Authority is the tool set.** `tools_for` gives these seven only to the configured names. `tools.enabled: false` takes them back: a session with no tool layer should not grow one because its name appears under `supervisor:`.
+- **Writes are budgeted, reads are not.** `session_steer`, `session_submit`, `session_stop`, `session_set_model` and `memory_edit` take one slot from a sliding hour (`writes_per_hour`, default 20) held in `supervisor.State`, per supervisor name. A model that has gone circular can do at most that much damage per hour and then reads a refusal telling it to report instead. Nothing that had no effect is charged: a steer or stop aimed at an idle session, a model switch refused by validation or aimed at a session already on that model, and every read are free, so the limit bounds what actually happened and not what the model typed. The budget is not refilled by `/reload`: `configure()` moves the names, model and limit and keeps the spent timestamps.
+- **What it sends is marked, and it cannot act on itself.** Submitted text and steering both carry a `[supervisor:<name>] ` prefix, the same shape as `core.CONTINUE_PROMPT`: a real user message that says in its own text that a person did not write it, in the history, the journal and every client. Self-steer, self-submit and self-stop are refused outright — its own turn is the one running, so those could only corrupt or cancel the answer in progress, and `/stop` from a client stays the way to cut it.
+
+**Its model is configurable separately** (`supervisor.model`) because of prefix caches: a different model is a different engine and a different server-side slot, so a supervisor watching the others cannot evict the cache they are running on. The shared llama.cpp server has one slot for everyone, which is what that eviction costs. It applies at session creation only: a restored session keeps the model it was last on, so a `/model` choice survives a restart, and naming a model at attach outranks the configured default.
+
+**`session_set_model` moves a session it supervises onto another configured model**, which is the same authority `supervisor.model` grants at creation, exercised later. It calls `Session.switch_model` — never `use_model`, and never `model_name` — because the switch is more than an assignment: the budget, the digest layer, the behavior layers and `history[0]` are all per-model, the server's cache slot changes underneath the conversation, and attached clients have to be told. `switch_model` holds the turn lock, emits `session_state what="model"` and persists, so the answer to "does it survive a restart?" is yes, exactly as a `/model` choice does, and `sessions_list` reports the model the session actually moved to because it reads `s.model_name` live. It refuses a busy target — moving a model mid-round is a different question from moving a queued session, and this tool does not answer it — refuses a model absent from `models:` before spending anything on an ssh forward, refuses the supervisor's own session (a person can do that to themselves with `/model`), and costs nothing when the target is already there.
+
+**What it cannot reach:** sessions on another core, and the handoff journal. `state/memory_store/long_term.md` stays append-only with no writer in the tool set, and nothing polls — the supervisor runs when something is submitted to it. Event-driven review (turn end, rollover, a stuck turn) is not built.
+
+`session_read` deliberately reports digests and the carryover rather than the whole window, and names the target's journal path instead of inlining it: the full record is reachable with `grep`/`sed` through `exec`, and pasting it would spend the supervisor's own window to no purpose. `journal_path()` returns a path only while the segment is healthy, so a supervisor is never pointed at a file the target has stopped writing.
+
+**`state_line` reads `measured()`, not `used_now()`.** `sessions_list` builds one per session, on the event loop, and `used_now()`'s fallback re-counts every message in that window — roughly 100 ms of tokenizer on a full one, per row. A listing is not worth stalling every streaming session for, so a window nobody has measured reports `unmeasured` rather than an estimate. Everything else in the line is already in memory.
+
 ---
 
 ## The thinking pad
@@ -343,7 +382,9 @@ The name becomes a filename by the same rule `state/` uses — everything outsid
 
 `recall(config, query, limit)` searches the handoff journal and `conversation.sessions_dir/index.jsonl`. It reads at most the newest 2 MiB of each, skips an incomplete first line, matches all literal query words on one line case-insensitively and returns newest matches per source. Queries are capped at 512 characters, limits at 20 matches per source (default five), and snippets at 600 characters. Results carry file paths, line positions (tail-relative when bounded) and journal headings when available. A bounded scan is explicitly marked; ordinary tool-output clipping still applies. Read errors are returned, not mistaken for no matches.
 
-The tool is gated by the ordinary tool allowlist and runs off-loop; it is in `PARALLEL_SAFE`. It searches across sessions, so neither it nor global facts are suitable for separating mutually untrusted users. No memory writer, automatic extraction, embedding model or supervisor is involved. The existing append-only handoff writer is unchanged.
+The tool is gated by the ordinary tool allowlist and runs off-loop; it is in `PARALLEL_SAFE`. It searches across sessions, so neither it nor global facts are suitable for separating mutually untrusted users.
+
+`memory.py` itself has no writer: the curated files are written by `memory_edit` in [supervisor.py](#supervisor), which is the only tool that touches them, and the journal's append-only writer in `session.py` has no editing counterpart. Automatic extraction at rollover and an embedding model are not built.
 
 ### Skills: a catalog, never a body
 
@@ -502,6 +543,7 @@ The three tiers, in full. The same division is stated for an operator in the REA
 - **An idle session takes the change immediately; a busy one takes it when its turn ends**, and the reply says how many of each. The deferred blob lives in `_pending_config` and is applied in `run_turn`'s `finally` — which is why `apply_config()` above is assignment-only.
 - **A setting a session changed for itself is left alone.** The test is whether the session's value still equals what the *old* config said; if not, the session changed it deliberately and keeps it. A session that auto-disabled its own rollover (see §3 of [reasoning.md](reasoning.md)) is not dragged back into the loop it just escaped.
 - **The reply names what moved, key by key** (`models.qwen38-local.context_length: 100000 -> 128000`), so a reload reports what it did rather than only that it happened.
+- **`supervisor:` moves the tools and the budget ceiling, not the model.** A reload re-resolves every session's tool set (`tools_for`), so adding a name takes the seven tools away from nothing and gives them to that session on the spot; removing one takes them back. `writes_per_hour` moves too, and the writes already spent do not — `State.configure` keeps the timestamps, so a reload cannot refill an allowance. `supervisor.model` is read only when a session is created, because moving a live conversation onto a different model behind the user's back is worse than the surprise of a new one starting on the configured default. Moving one that is *asked* to move is a different thing and is what `session_set_model` is for.
 - **A model deleted from the config does not move the sessions using it.** They keep the engine they have, which still works, and are told `/model` can no longer return to it. Stated from the code side: **a session pinned to a model that vanished from the config keeps its engine** rather than being silently moved — but that engine is no longer in `_engines`, so `close()` will not close it at shutdown. Known leak.
 
 ### `/restart` — for the keys reload cannot reach
@@ -600,7 +642,7 @@ Collected from reading the code. Each of these has a comment in the source expla
 4. **`self.config` is mutated in place, never rebound.**
 5. **`LIVE_SCHEMA` bumps discard users' live conversations.**
 6. **`/new` is irreversible**; `/clear` is not. Do not make them more alike.
-7. **`_last_used` is published mid-turn** by `tally` on every round where `history_shaped=True`, so the pad wall tracks the window as tool results land. The corollary: **every path that changes what the next prompt contains must clear it.** That is `repair_history`, `apply_config` (when the tool schemas moved — the history is untouched, but the other half of the prompt is not), `_digest_turn`, `_expand_digests`, the `max_history` trim in `_after_turn`, `roll_over`, `use_model`, `reload_session_behavior`, and both `/clear` and `/new`. Ten sites; the only other two assignments are `__init__` and `load_state`, which set the value rather than invalidating it. The easy-to-miss ones are `apply_config` and `_expand_digests`: neither reshapes `history` the way a trim does, and both change what the next prompt holds. Leave it set and the next headroom check reads a window that no longer exists, then rolls over to relieve pressure that call had already relieved.
+7. **`_last_used` is published mid-turn** by `tally` on every round where `history_shaped=True`, so the pad wall tracks the window as tool results land. The corollary: **every path that changes what the next prompt contains must clear it.** That is `repair_history`, `apply_config` (when the tool schemas moved — the history is untouched, but the other half of the prompt is not), `_digest_turn`, `_expand_digests`, the `max_history` trim in `_after_turn`, `roll_over`, `use_model`, `reload_session_behavior`, `SessionManager.rename` (a rename can move a session onto or off the supervisor tools, so its schemas move without its history), and both `/clear` and `/new`. Eleven sites; the only other two assignments are `__init__` and `load_state`, which set the value rather than invalidating it. The easy-to-miss ones are `apply_config` and `_expand_digests`: neither reshapes `history` the way a trim does, and both change what the next prompt holds. Leave it set and the next headroom check reads a window that no longer exists, then rolls over to relieve pressure that call had already relieved.
 8. **`persist()` writes `settled(history)` but does not modify the live history** — disk and memory intentionally disagree after an interrupted turn until `repair_history()` runs. Don't "fix" it.
 9. **`/reload` is intentionally outside the turn lock** (`Session.command()`). Taking it deadlocks, because `reload` defers busy sessions and would defer the one that asked.
 10. **An unknown command issued during a turn reports "a turn is running"**, not "unknown command" — the lock check precedes the fall-through.
@@ -608,4 +650,6 @@ Collected from reading the code. Each of these has a comment in the source expla
 12. **A digest requires a demonstrably healthy journal.** `_digest_turn` discards the only in-context copy of a turn's working-out, so it checks rather than assumes: `journal_ok()` **and** `journal_blocks()` strictly greater than the high-water mark taken before the turn started. `jot()` never raises — a segment that filled the disk on the first tool call looks exactly like one that recorded everything, and dropping history on that evidence would be silent, total loss. Everything else in that method fails toward keeping the context.
 13. **`/digest expand` parses the pointer, not the model.** The `[full record: grep …]` line is appended by `build_turn_digest`, never written by the model, precisely so the undo can recover the turn number and segment path with `DIGEST_POINTER_RX`. A model asked to point the way back into its own journal transcribes paths inaccurately, and a wrong path reads as "no record of it" rather than as an error.
 14. **"Servable" must stay equal to "in `webui.files_dir`".** `exec` and `read_file` reach anything this process can, so `show_image` is the single place a file crosses to the side anyone holding `core.token` can fetch over HTTP — and it **copies** rather than serving the original path for exactly that reason. `/files/<name>` then refuses anything that is not a flat filename with an image extension: a remote URL, a `data:` URL, a subdirectory, a traversal and a symlink pointing out of the root are all turned down, by the renderer *and* again by the route, because this is the one path that turns model output into a filesystem read. Widen either side and the invariant is the thing that breaks, not the feature. It never overwrites either: a name already held by *different* bytes gets `-2`, because the directory is shared by every session and a silent clobber would cross conversations. (Re-copying identical bytes reuses what is there.)
+16. **A session's tools come from `tools_for(name)`, and nowhere else.** The supervisor's seven tools exist only for the configured names, and that is the whole enforcement — so every path that gives a session a tool set must ask `tools_for`: creation, `restore`, `rename`, and the reload blob. A new path that assigns `self._tools` directly hands a non-supervisor a supervisor's tools, or takes them away mid-life from one that has them, and nothing complains.
 15. **Lift maths before markdown, never after.** `$…$`, `\(…\)`, `$$…$$` and `\[…\]` are extracted from the text *before* the markdown pass, because otherwise `*` and `_` in an exponent become emphasis. And `$` inside a code span or a fenced block is never maths — `echo $HOME` and `it cost $5` stay literal. A formula KaTeX rejects keeps its source in the theme's error colour rather than taking the message down, and if KaTeX fails to load the page falls back to the TeX source in a code span: the vendored copy in `web/vendor/` is a checked-in file, not a CDN link, because the core often has no route to the internet.
+17. **`Session.lock` is not reentrant, so a guarded method comes in two halves.** `command()` takes the turn lock before dispatching anything below its busy guard, which means a state-changing helper called from there must have a `_locked` body and must not re-check `self.busy` — `busy` reads whether the lock is held, so from inside the lock it is always true and the guard would refuse the very call it guards. `switch_model` / `_switch_model_locked` is that pair: `command()` uses the locked half, `supervisor.session_set_model` uses the guarded one. A third caller added to the wrong half hangs that session's turn silently rather than raising anything.

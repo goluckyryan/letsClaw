@@ -25,6 +25,10 @@ The repo root is where `serve.sh` lives. Resolve every path below against it.
 - Blocking work in the core (file reads, directory scans) goes through
   `asyncio.to_thread`.
 - `self.config` is mutated in place, never rebound.
+- A session's tool set comes from `SessionManager.tools_for(name)` — creation,
+  restore, rename and the reload blob all ask it. That function is the whole
+  enforcement of the supervisor's extra tools, so a new path that assigns
+  `session.tools` directly either leaks them or takes them away mid-life.
 - Never write into the real `state/` from a test or a scratch script. Give it
   a temp directory in every config path you pass.
 
