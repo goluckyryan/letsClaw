@@ -17,6 +17,15 @@ names the Discord and sub-agent ideas.
   hands it an event) and the judgement step that decides which fact is worth
   adding. Plan:
   [`docs/supervisor-plan.md`](../docs/supervisor-plan.md).
+* **Discord: map a channel to a session on another server.**
+  `discord_client.py` binds one bot to one core (`discord.core` URL) and maps
+  channels to session names on that core only. A channel cannot point at a
+  remote core's sessions. Options: per-channel core override (channel →
+  (core URL, session name), client opens one WS per core), or run a second
+  Discord client process with its own bot token and config pointed at the
+  remote core (needs `core.token` for that core, e.g. dcs0's `8770` bound to
+  `0.0.0.0`). Constraint: one bot token = one gateway connection, so the
+  second-client route requires a second bot app/token.
 
 ## Improvements
 
