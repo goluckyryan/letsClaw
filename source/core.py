@@ -640,6 +640,8 @@ class Session:
 
     def __init__(self, name, manager, config):
         self.name = name
+        self.discord_owner = None
+        self.previous_names = []
         self.manager = manager
         self.config = config
         conv = config.get("conversation", {})
@@ -1364,13 +1366,18 @@ class Session:
 
     # ---- persistence -----------------------------------------------------
 
-    async def persist(self):
+    async def persist(self, *, strict=False, force=False):
+        async with self._save_lock:
+            return await self._persist(strict=strict, force=force)
+
+    @store.serialized
+    async def _persist(self, *, strict=False, force=False):
         """Write this session to state/live/ so a restart does not lose it.
 
         Called after every turn and after anything that rewrites the history, so
         a kill -9 costs the turn in flight and nothing else. Never takes
-        self.lock — every caller already holds it — and never raises: failing to
-        save is worth a log line, not a dead session.
+        self.lock — every caller already holds it — and normally returns False
+        on failure. strict=True propagates errors requiring durable success.
 
         A session nobody has spoken in is not written. Attaching to a name is how
         you create it, so a typo would otherwise leave a file that, since nothing
@@ -1379,11 +1386,25 @@ class Session:
         """
         history = settled(self.history)
         body = [m for m in history if m.get("role") != "system"]
-        if not body and not self._persisted:
-            return
-        payload = {
+        if not body and not self._persisted and not force:
+            return True
+        payload = self.live_payload(history)
+        try:
+            await store.save_live(payload, self.config)
+            self._persisted = True
+            return True
+        except (OSError, TypeError, ValueError) as e:
+            logger.warning("session %s: could not save: %s", self.name, e)
+            if strict:
+                raise
+            return False
+
+    def live_payload(self, history=None):
+        return {
             "v": store.LIVE_SCHEMA,
             "name": self.name,
+            "discord_owner": self.discord_owner,
+            "previous_names": self.previous_names,
             # Deliberately additive rather than a LIVE_SCHEMA bump: a bump makes
             # load_live skip every file written before it, which would throw away
             # the user's live conversations to gain an id. load_state mints one
@@ -1422,20 +1443,16 @@ class Session:
             # The system message goes too. A rolled-over session carries a
             # === CONTINUED SESSION === block holding a model-written handoff and
             # a transcript path — regenerating the prompt would destroy it.
-            "messages": history,
+            "messages": settled(self.history) if history is None else history,
         }
-        try:
-            async with self._save_lock:
-                await store.save_live(payload, self.config)
-            self._persisted = True
-        except (OSError, TypeError, ValueError) as e:
-            logger.warning("session %s: could not save: %s", self.name, e)
 
     def load_state(self, payload):
         """Take the non-history half of a saved payload. See restore()."""
         # A file written before session_id existed has none; the one minted in
         # __init__ stands and is persisted on the next save.
         self.session_id = payload.get("session_id") or self.session_id
+        self.discord_owner = payload.get("discord_owner")
+        self.previous_names = payload.get("previous_names", [])
         # int_or throughout: this is a file on disk, and a torn write or a
         # hand-edit makes any of these a string or None. restore() walks every
         # session in state/live, so one unparseable number raising here would
@@ -4018,29 +4035,39 @@ class SessionManager:
         if s is not None:
             return s
         async with self._create_lock:
-            # Checked again: whoever held the lock first may have just made it.
-            s = self.sessions.get(name)
+            # Follow a stale reconnect after a committed rename rather than
+            # creating an empty second identity under its previous name.
+            s = self.sessions.get(name) or next(
+                (item for item in self.sessions.values() if name in item.previous_names), None)
             if s is not None:
                 return s
-            s = Session(name, self, self.config)
-            s.session_id = await self._new_session_id()
-            s.tools, s.schemas, s.tools_tok = self.tools_for(name)
-            # A supervisor's configured model, unless the attach named one: a
-            # person passing ?model= is asking for that model right now, and
-            # that outranks a default. Applied at creation only — restore()
-            # honours the model a session was last on, so a /model choice
-            # survives a restart, and a supervisor added to an existing session
-            # keeps its model until it is moved with /model.
-            await s.use_model(model
-                              or (self.supervisor.model
-                                  if self.supervisor.is_supervisor(name) else None))
-            # Registered in the dict last, and only once it is fully built: a
-            # half-initialised session must never be visible under its name.
-            self.sessions[name] = s
-            await store.register_id(s.session_id, name, self.config)
-            logger.info("session %s created on model %s (id %s)",
-                        name, s.model_name, s.session_id)
-            return s
+            return await self._create_session(name, model)
+
+    async def _create_session(self, name, model=None, *, discord_owner=None):
+        """Create while the caller holds _create_lock."""
+        s = Session(name, self, self.config)
+        s.discord_owner = discord_owner
+        s.session_id = await self._new_session_id()
+        s.tools, s.schemas, s.tools_tok = self.tools_for(name)
+        # A supervisor's configured model, unless the attach named one: a
+        # person passing ?model= is asking for that model right now, and
+        # that outranks a default. Applied at creation only — restore()
+        # honours the model a session was last on, so a /model choice
+        # survives a restart, and a supervisor added to an existing session
+        # keeps its model until it is moved with /model.
+        await s.use_model(model
+                          or (self.supervisor.model
+                              if self.supervisor.is_supervisor(name) else None))
+        # Discord ownership must be durable before a socket can see the session.
+        if discord_owner:
+            await s.persist(strict=True, force=True)
+        # Registered in the dict last, and only once it is fully built: a
+        # half-initialised session must never be visible under its name.
+        self.sessions[name] = s
+        await store.register_id(s.session_id, name, self.config)
+        logger.info("session %s created on model %s (id %s)",
+                    name, s.model_name, s.session_id)
+        return s
 
     async def request_restart(self, force=False):
         """Arm a restart of the core process. Returns before anything happens.
@@ -4463,7 +4490,24 @@ class SessionManager:
         model each waited the full fifteen seconds, and the core served nothing
         until both had.
         """
-        for payload in reversed(await store.load_live(self.config)):
+        payloads = await store.load_live(self.config)
+        names_path = paths.resolve((self.config.get("discord") or {}).get("names_file"),
+                                   "state/discord_names.json")
+        try:
+            original_names = json.loads(await asyncio.to_thread(names_path.read_text))
+        except FileNotFoundError:
+            original_names = {}
+        # An unreadable ownership registry must not silently unlock native sessions.
+        if not isinstance(original_names, dict):
+            raise ValueError("invalid Discord original-session registry")
+        for payload in payloads:
+            if "discord_owner" not in payload:
+                owner = next((str(k) for k, v in original_names.items()
+                              if v == payload["name"]), None)
+                native = re.fullmatch(r"discord-(\d+)", payload["name"])
+                dm = re.fullmatch(r"discord-dm-(\d+)", payload["name"])
+                payload["discord_owner"] = owner or (native[1] if native else
+                                                     "dm:" + dm[1] if dm else None)
             name = payload["name"]
             if name in self.sessions:
                 continue
@@ -4501,12 +4545,16 @@ class SessionManager:
             s.load_state(payload)
             await self._adopt_session_id(s, payload)
             self.sessions[name] = s
+            if s.discord_owner:
+                await s.persist(strict=True, force=True)
             logger.info("session %s restored: %d messages on %s (id %s)",
                         name, len(s.history) - 1, s.model_name, s.session_id)
         return len(self.sessions)
 
     def describe(self):
         return [{"name": s.name, "model": s.model_name,
+                 "discord_owner": s.discord_owner,
+                 "previous_names": s.previous_names,
                  "messages": len([m for m in s.history if m["role"] != "system"]),
                  # The session's own counters, the same pair the gutter stamps
                  # blocks with. turn_id survives a rollover; round_id is 0
@@ -4520,78 +4568,127 @@ class SessionManager:
                  "clients": len(s.subscribers), "busy": s.busy}
                 for s in self.sessions.values()]
 
-    async def rename(self, old, new):
-        """Give a session a different name. The conversation is untouched.
+    async def rename(self, old, new, *, discord_channel=None):
+        # Never release these locks before the disk worker and in-memory commit
+        # both finish, even when an HTTP requester disconnects.
+        task = asyncio.create_task(self._rename(old, new, discord_channel))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
 
-        Refused while a turn is running: emit() stamps every event with self.name,
-        so a rename underneath a turn would split that turn's events across two
-        names, and a client filtering on the name it knows would see half of them.
+    async def _rename(self, old, new, discord_channel):
+        async with self._create_lock:
+            s = self.sessions.get(old)
+            if s is None:
+                return {"ok": False, "error": f"no session {old!r}"}
+            if s.discord_owner and s.discord_owner != discord_channel:
+                return {"ok": False, "error": "rename this session's original Discord channel instead"}
+            new = new.strip() if isinstance(new, str) else ""
+            if not new or len(new) > 64 or any(c in new for c in "/\\\t\r\n"):
+                return {"ok": False, "error": "a name must be 1-64 characters without slashes or control whitespace"}
+            if new == old:
+                return {"ok": True, "name": new, "was": old}
+            if new in self.sessions or any(
+                    item is not s and new in item.previous_names for item in self.sessions.values()):
+                return {"ok": False, "error": f"session {new!r} already exists or is a rename alias"}
+            if s.busy:
+                return {"ok": False, "error": "a turn is running in this session"}
+            async with s.lock, s._save_lock:
+                return await self._migrate_session(s, old, new)
 
-        Transcripts already written keep the old name in their filename — they are
-        records of what the session was called when they were archived. The live
-        file is the opposite: it is the session, so it moves with it.
-        """
-        s = self.sessions.get(old)
-        if s is None:
-            return {"ok": False, "error": f"no session {old!r}"}
-        new = (new or "").strip()
-        if not new or len(new) > 64 or "/" in new:
-            return {"ok": False,
-                    "error": "a name must be 1-64 characters and cannot contain '/'"}
-        if new == old:
-            return {"ok": True, "name": new, "was": old}
-        if new in self.sessions:
-            return {"ok": False, "error": f"session {new!r} already exists"}
-        if s.busy:
-            return {"ok": False, "error": "a turn is running in this session"}
+    @store.serialized
+    async def _migrate_session(self, s, old, new):
+        try:
+            tools, schemas, tokens = self.tools_for(new)
+            old_behavior = self.session_behavior_path(old)
+            if old_behavior and old_behavior.exists() and any(
+                    other is not s and self.session_behavior_path(other.name) == old_behavior
+                    for other in self.sessions.values()):
+                raise ValueError("the behavior file is shared with another session")
+            payload, refs = await store.migrate(
+                s.live_payload(), old, new, self.config,
+                (self.session_behavior_path(old), self.session_behavior_path(new)))
+        except (OSError, TypeError, ValueError) as e:
+            logger.exception("session migration failed")
+            return {"ok": False, "error": f"session migration failed: {e}"}
         del self.sessions[old]
         s.name = new
+        s.history = payload["messages"]
+        s.previous_names = payload["previous_names"]
+        s.memory_block = store.migration.rewrite(s.memory_block, refs)
+        if s._journal is not None:
+            s._journal.session_name = new
+            if s._journal.path is not None:
+                s._journal.path = Path(refs.get(str(s._journal.path), str(s._journal.path)))
+        s._persisted = True
         self.sessions[new] = s
-        # The tool set is keyed by name, so a rename moves it: onto the
-        # supervisor tools if the new name is configured as one, off them if the
-        # old name was. Idle by the guard above, so swapping is safe here.
-        # The measurement goes with the old block, as apply_config's does: the
-        # schemas ride in every request, and this prompt now carries another set.
-        new_tools, new_schemas, new_tools_tok = self.tools_for(new)
-        if new_schemas != s.schemas:
-            s._last_used = None
-        s.tools, s.schemas, s.tools_tok = new_tools, new_schemas, new_tools_tok
-        # Emitted after the rename, so emit() stamps it with the new name — that
-        # stamp is what tells an attached client where it now is. Nobody is
-        # disconnected: same session object, same socket, same scrollback.
-        s.emit(ev("session_state", what="renamed", was=old))
-        # The index is the only record that these two names are one conversation:
-        # transcripts written before now keep the old name for ever, and the live
-        # file is about to stop mentioning it at all. Non-fatal — a rename that
-        # worked must not be reported as failed because a log line did not land.
+        s.tools, s.schemas, s.tools_tok = tools, schemas, tokens
+        s._last_used = None
+        # Other live windows may refer to this session's transcripts.
+        for other in self.sessions.values():
+            if other is not s:
+                other.history[:] = store.migration.rewrite(other.history, refs)
+                other.memory_block = store.migration.rewrite(other.memory_block, refs)
+        # The per-session behavior file moved with its conversation. Keep the
+        # existing prompt intact; reload/rollover can refresh its cached layer.
         try:
-            await store.append_index(
-                {"t": "rename", "id": s.session_id, "from": old, "to": new},
-                self.config)
-        except OSError as e:
-            logger.warning("could not record the rename in the session index: %s", e)
-        # The id log names the conversation too; an entry still showing the old
-        # name would misidentify every archive written under the id from now on.
-        try:
-            await store.register_id(s.session_id, new, self.config)
-        except OSError as e:
-            logger.warning("could not update the session id log: %s", e)
-        # Write the new file before unlinking the old one. Interrupted between
-        # the two, the session comes back under both names — recoverable, unlike
-        # coming back under neither.
-        # The prompt depends on the name now: models/sessions/<name>.md is the
-        # third layer, so a renamed session must pick up the file for what it
-        # is called *now* or it keeps the old channel's instructions. Carryover
-        # first, as every rebuild must.
-        try:
-            await s.reload_session_behavior()
+            await self.refresh_behaviors()
         except Exception:
-            logger.exception("session %s: could not re-resolve its behavior "
-                             "file after the rename", new)
-        await s.persist()
-        await store.delete_live(old, self.config)
+            logger.exception("could not refresh behavior cache after rename")
+        s.emit(ev("session_state", what="renamed", was=old))
         logger.info("session %s renamed to %s", old, new)
         return {"ok": True, "name": new, "was": old}
+
+    async def discord_session(self, channel, previous, desired, *, create=False):
+        """Resolve original ownership, never a channel's current selection."""
+        channel = str(channel)
+        if not channel.isdigit():
+            return {"ok": False, "error": "invalid Discord channel id"}
+        if not isinstance(desired, str) or not desired.strip() or len(desired) > 64 \
+                or any(c in desired for c in "/\\\t\r\n"):
+            return {"ok": False, "error": "invalid Discord session name"}
+        desired = desired.strip()
+        async with self._create_lock:
+            owned = next((s for s in self.sessions.values()
+                          if s.discord_owner == channel), None)
+            if owned is None:
+                s = self.sessions.get(previous)
+                if s is None and not create:
+                    return {"ok": True, "name": desired, "missing": True}
+                created = s is None
+                if created:
+                    if desired in self.sessions or any(
+                            desired in item.previous_names for item in self.sessions.values()):
+                        return {"ok": False, "error": "destination session already exists or is a rename alias"}
+                    try:
+                        s = await self._create_session(desired, discord_owner=channel)
+                    except (OSError, TypeError, ValueError) as e:
+                        return {"ok": False, "error": str(e)}
+                async with s.lock:
+                    legacy_dm = ("dm:" + previous.removeprefix("discord-dm-")
+                                 if isinstance(previous, str) and previous.startswith("discord-dm-")
+                                 else None)
+                    if s.discord_owner not in (None, channel, legacy_dm):
+                        return {"ok": False, "error": "session belongs to another Discord channel"}
+                    if not created and s.discord_owner is None:
+                        # A name collision with an independent session is not
+                        # evidence of original ownership. Legacy sessions are
+                        # recovered from the original-name registry at startup.
+                        return {"ok": False, "error": "original name belongs to an independent session"}
+                    before = s.discord_owner
+                    s.discord_owner = channel
+                    try:
+                        await s.persist(strict=True, force=True)
+                    except (OSError, TypeError, ValueError) as e:
+                        s.discord_owner = before
+                        return {"ok": False, "error": str(e)}
+                owned = s
+        result = await self.rename(owned.name, desired, discord_channel=channel)
+        if result["ok"]:
+            result["previous_names"] = owned.previous_names
+        return result
 
     async def delete(self, name):
         """Forget a session, and everything it ever wrote.
@@ -4609,9 +4706,8 @@ class SessionManager:
         wrong — a delete that leaves megabytes of transcripts behind is not the
         thing the button says it is, and there was no other way to reach them.
 
-        Scoped by id, never by name: a renamed session's older archives still
-        carry whatever it was called at the time, and the id is the only thing
-        joining them.
+        Scoped by id, never by name: legacy archives may predate complete
+        rename migration, and the stable id joins every conversation window.
 
         Two things are deliberately left, and should stay left. Nobody should
         "complete" this later:

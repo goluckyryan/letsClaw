@@ -17,11 +17,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import inspect
+from functools import wraps
 from datetime import datetime
 from pathlib import Path
 
 import config as config_lib
 import paths
+import session_migration as migration
 
 logger = logging.getLogger("letclaw.session")
 
@@ -121,12 +124,76 @@ def _safe(name):
     return paths.safe_name(name)
 
 
+# All durable session writers share the migration gate. Reentrant only for the
+# owning task (archive -> index); inherited task contexts must not bypass it.
+_storage_lock = asyncio.Lock()
+_storage_owner = None
+_reference_moves = {}
+
+
+def serialized(fn):
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    async def locked(*args, **kwargs):
+        global _storage_owner
+        task = asyncio.current_task()
+        if _storage_owner is task:
+            return await fn(*args, **kwargs)
+        async with _storage_lock:
+            _storage_owner = task
+            try:
+                bound = signature.bind(*args, **kwargs).arguments
+                config = bound.get("config") or getattr(bound.get("self"), "config", None)
+                await durable_thread(migration.recover, migration_path(config))
+                return await fn(*args, **kwargs)
+            finally:
+                _storage_owner = None
+    return locked
+
+
+async def durable_thread(fn, *args):
+    """Cancellation cannot release a disk lock while its worker still writes."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
 # ---- the live store: conversations as they stand right now -----------------
 
 
 def live_dir(config=None):
     return paths.resolve((config or {}).get("conversation", {}).get("live_dir"),
                          DEFAULT_LIVE_DIR)
+
+
+def migration_path(config=None):
+    return live_dir(config) / ".rename-transaction"
+
+
+@serialized
+async def migrate(payload, old, new, config=None, behavior_paths=(None, None)):
+    def work():
+        import sys
+        changes, result, refs = migration.plan(
+            sys.modules[__name__], payload, old, new, config or {}, behavior_paths)
+        migration.commit(migration_path(config), changes)
+        return result, refs
+    result, refs = await durable_thread(work)
+    known = _reference_moves.setdefault(str(migration_path(config)), {})
+    known.update({key: migration.rewrite(value, refs) for key, value in known.items()})
+    known.update(refs)
+    for key in list(known):
+        if key == known[key]:
+            del known[key]
+    return result, refs
+
+
+def current_references(value, config=None):
+    return migration.rewrite(value, _reference_moves.get(str(migration_path(config)), {}))
 
 
 def live_path(name, config=None):
@@ -141,6 +208,7 @@ def live_path(name, config=None):
     return live_dir(config) / f"{_safe(name)}-{digest}.json"
 
 
+@serialized
 async def save_live(payload, config=None):
     """Write one session's state, replacing what was there. Returns the path.
 
@@ -149,15 +217,18 @@ async def save_live(payload, config=None):
     this store exists to survive — leaves the previous good file, never a truncated
     one. Compact JSON, unlike the indented archives: this runs after every turn.
     """
+    payload = current_references(payload, config)
     path = live_path(payload["name"], config)
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    await asyncio.to_thread(paths.atomic_write, path, blob)
+    await durable_thread(paths.atomic_write, path, blob)
     return path
 
 
+@serialized
 async def load_live(config=None):
-    """Every session on disk, newest first. Never raises.
+    """Every session on disk, newest first, after pending rename recovery.
 
+    Recovery failure raises rather than exposing a partially migrated store.
     A file that will not parse is logged and skipped, not deleted: one bad file
     must not stop the core from starting, and it may still be worth looking at.
     """
@@ -185,9 +256,10 @@ async def load_live(config=None):
         out.sort(key=lambda d: d.get("saved_at") or "", reverse=True)
         return out
 
-    return await asyncio.to_thread(_read)
+    return await durable_thread(_read)
 
 
+@serialized
 async def delete_live(name, config=None):
     """Forget a session on disk. Silent if it was never written."""
     path = live_path(name, config)
@@ -200,7 +272,7 @@ async def delete_live(name, config=None):
         for orphan in path.parent.glob(f".{path.name}.*.tmp"):
             orphan.unlink(missing_ok=True)
 
-    await asyncio.to_thread(_unlink)
+    await durable_thread(_unlink)
 
 
 def log_dir(config=None):
@@ -243,13 +315,15 @@ def _write_id_log(path, records):
         "\n".join([_ID_LOG_HEADER] + ["\t".join(r) for r in records]) + "\n")
 
 
+@serialized
 async def known_ids(config=None):
     """Every session id currently registered — what a new id must avoid."""
     path = id_log_path(config)
     async with _id_log_lock:
-        return {r[0] for r in await asyncio.to_thread(_read_id_log, path)}
+        return {r[0] for r in await durable_thread(_read_id_log, path)}
 
 
+@serialized
 async def register_id(session_id, name, config=None):
     """Record a session id, or update the name recorded against it.
 
@@ -269,9 +343,10 @@ async def register_id(session_id, name, config=None):
         _write_id_log(path, kept)
 
     async with _id_log_lock:
-        await asyncio.to_thread(_upsert)
+        await durable_thread(_upsert)
 
 
+@serialized
 async def unregister_id(session_id, config=None):
     """Drop a session id from the registry. True if it was there.
 
@@ -293,7 +368,7 @@ async def unregister_id(session_id, config=None):
         return True
 
     async with _id_log_lock:
-        return await asyncio.to_thread(_remove)
+        return await durable_thread(_remove)
 
 
 def sessions_dir(config=None):
@@ -303,6 +378,7 @@ def sessions_dir(config=None):
                          DEFAULT_SESSIONS_DIR)
 
 
+@serialized
 async def purge_archives(session_id, config=None):
     """Delete one session's archived transcripts and journals. (files, bytes).
 
@@ -340,9 +416,10 @@ async def purge_archives(session_id, config=None):
             bytes_freed += size
         return files, bytes_freed
 
-    return await asyncio.to_thread(_purge)
+    return await durable_thread(_purge)
 
 
+@serialized
 async def append_index(record, config=None, at=None):
     """Append one record to the session index, stamped. Returns its path.
 
@@ -379,10 +456,11 @@ async def append_index(record, config=None, at=None):
             f.write(line)
 
     async with _index_lock:
-        await asyncio.to_thread(_append)
+        await durable_thread(_append)
     return path
 
 
+@serialized
 async def save_transcript(history, model_name, config=None, session_name="session",
                           session_id=None):
     """Write the full message list to the sessions dir. Returns the path.
@@ -394,10 +472,9 @@ async def save_transcript(history, model_name, config=None, session_name="sessio
     at the time. The name is still there because an id alone tells you nothing
     at a glance, and the timestamp sorts within a conversation.
 
-    The name is not disambiguated: two rollovers of one session inside the same
-    second would write the same file twice and the second would win. That takes
-    a rollover whose handoff never runs — the model server unreachable, or no
-    headroom left to summarise — and is accepted as not worth guarding.
+    Collisions append -2, -3, ... after the timestamp. Each completed archive
+    is published exclusively, so even a competing writer cannot replace an
+    earlier window. The index records the actual allocated filename.
 
     Serialising a full history can be megabytes at a 262144-token window, so the
     encode and the write both happen off the event loop — otherwise one rollover
@@ -410,24 +487,29 @@ async def save_transcript(history, model_name, config=None, session_name="sessio
         "session": session_name,
         "session_id": session_id,
         "model": model_name,
-        "messages": history,
+        "messages": current_references(history, config),
     }
     # A caller with no id at all still has to produce a sortable, id-shaped
     # prefix rather than a ragged name — in practice only roll_over writes here,
     # and it always passes one.
     sid = _safe(str(session_id)) if session_id else "0" * 8
-    path = directory / f"{sid}_{_safe(session_name)}_{_stamp()}.json"
+    stem = f"{sid}_{_safe(session_name)}_{_stamp()}"
 
     def _write():
-        # Atomic for the same reason every other durable write here is, even
-        # though the name is unique and nothing is being replaced: a torn write
-        # leaves a truncated archive under a name that looks complete, and
-        # roll_over has already thrown the live history away by the time anyone
-        # reads it back. This is the one artifact that cannot be regenerated.
-        paths.atomic_write(path, json.dumps(payload, indent=2, ensure_ascii=False))
-        return path
+        blob = json.dumps(payload, indent=2, ensure_ascii=False)
+        path = directory / f"{stem}.json"
+        number = 2
+        while True:
+            try:
+                paths.atomic_write(path, blob, exclusive=True)
+                return path
+            except FileExistsError:
+                if not path.exists() and not path.is_symlink():
+                    raise
+                path = directory / f"{stem}-{number}.json"
+                number += 1
 
-    final = await asyncio.to_thread(_write)
+    final = await durable_thread(_write)
     # The transcript is the artifact; the index is a convenience over it. Losing
     # the index must never cost the archive, so this failure only warns.
     try:
@@ -507,11 +589,9 @@ class Journal:
         directory.mkdir(parents=True, exist_ok=True)
         sid = _safe(str(self.session_id)) if self.session_id else "0" * 8
         stem = f"{sid}_{_safe(self.session_name)}_{_stamp()}"
-        # Unlike save_transcript, this one must disambiguate. The stamp has
-        # second resolution and a rollover closes one segment and opens the next
-        # immediately, so two of them inside one second is ordinary rather than
-        # a failure — and colliding here would not overwrite the closed segment
-        # but silently *append* the new window to the end of it.
+        # A rollover can close and reopen segments in the same second. A
+        # collision here would append a new window to a closed segment, rather
+        # than replacing an archive as a non-exclusive transcript write would.
         path = directory / f"{stem}.md"
         n = 2
         while path.exists():
@@ -540,11 +620,12 @@ class Journal:
         """
         return not self._broken
 
+    @serialized
     async def write(self, header, body=""):
         """Append one block. Never raises."""
         if self._broken:
             return
-        body = (body or "").strip("\n")
+        body = current_references((body or "").strip("\n"), self.config)
         if len(body) > self.max_block:
             half = self.max_block // 2
             body = (f"{body[:half]}\n...[journal: {len(body) - self.max_block} "
@@ -562,13 +643,14 @@ class Journal:
 
         try:
             async with self._lock:
-                await asyncio.to_thread(_append)
+                await durable_thread(_append)
             self.blocks += 1
         except OSError as e:
             self._broken = True
             logger.warning("journal for %s: closing this segment early: %s",
                            self.session_name, e)
 
+    @serialized
     async def close(self):
         """Finish the segment and index it. Returns its path, or None.
 
@@ -593,6 +675,7 @@ class Journal:
         return path
 
 
+@serialized
 async def append_handoff(text, model_name, transcript_path, config=None,
                          session_name="session", journal_path=None):
     """Append a handoff under a timestamped heading in the long-term memory file.
@@ -603,6 +686,11 @@ async def append_handoff(text, model_name, transcript_path, config=None,
     """
     config = config or {}
     path = paths.resolve(config.get("memory", {}).get("long_term_file"), DEFAULT_LONG_TERM)
+    text = current_references(text, config)
+    if transcript_path:
+        transcript_path = current_references(str(transcript_path), config)
+    if journal_path:
+        journal_path = current_references(str(journal_path), config)
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     entry = [f"\n## {stamp}  [{session_name}]  ({model_name})\n"]
     if journal_path:
@@ -618,7 +706,7 @@ async def append_handoff(text, model_name, transcript_path, config=None,
             f.write(blob)
 
     async with _handoff_lock:
-        await asyncio.to_thread(_append)
+        await durable_thread(_append)
     return path
 
 

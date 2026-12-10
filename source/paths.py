@@ -16,8 +16,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def atomic_write(path, text, encoding="utf-8"):
+def atomic_write(path, text, encoding="utf-8", *, exclusive=False):
     """Replace `path` with `text`, or leave the old contents untouched.
+
+    With exclusive=True, publish the completed temp file using a hard link
+    instead of replacing the destination. An existing destination raises
+    FileExistsError without changing it, including when another writer races.
+    This requires a filesystem supporting hard links; there is no unsafe fallback.
 
     A plain `write_text` truncates first and writes after, so a crash between
     the two leaves an empty or half-written file — and the things written this
@@ -62,7 +67,11 @@ def atomic_write(path, text, encoding="utf-8"):
             if mode is not None:
                 os.fchmod(f.fileno(), mode)
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        if exclusive:
+            os.link(tmp, path)
+            os.unlink(tmp)
+        else:
+            os.replace(tmp, path)
     except BaseException:
         # Never leave the temp file behind: these directories are listed by
         # load_live and by `ls state/live`, and a drift of .tmp files is both

@@ -28,6 +28,7 @@ takes a config dict rather than a Session.
 
 import asyncio
 import re
+import threading
 import time
 from collections import deque
 
@@ -51,6 +52,17 @@ _MAX_HEADING_CHARS = 120
 
 MODES = ("add", "update", "retire")
 DEFAULT_WRITES_PER_HOUR = 20
+
+# Held inside the worker, so cancelling its awaiter cannot unlock an unfinished
+# read–modify–write. All managers in this process share the resolved-path key.
+_memory_locks = {}
+_memory_locks_guard = threading.Lock()
+
+
+def _memory_lock(path):
+    with _memory_locks_guard:
+        return _memory_locks.setdefault(path, threading.Lock())
+
 
 # What a submitted task opens with in the receiving session's history. origin
 # alone rides the turn_start event and then vanishes; the text is what that
@@ -486,6 +498,10 @@ async def _memory_edit(mgr, who: str, target: str, mode, heading: str, body: str
         path = (root / f"{target}.md").resolve()
         if path.parent != root:
             return "error: target resolves outside memory.curated_dir"
+        with _memory_lock(path):
+            return _edit(path)
+
+    def _edit(path):
         text = (path.read_text(encoding="utf-8", errors="replace")
                 if path.is_file() else "")
 

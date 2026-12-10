@@ -339,10 +339,12 @@ class ToolMarkupFilter:
     until it is one or the other. That is what stops a client rendering half an
     XML tag, and what stopped Discord posting the whole call as prose.
 
-    A block is only returned as a call when no prose follows it. A real call
-    ends the round because the model stops to wait for its result; prose after
-    the markup means the model was describing a call, not making one, and
-    running that would act on an example.
+    Calls are returned only when no prose follows any block, including between
+    blocks. Once prose rejects the sequence, later blocks cannot revive it.
+    Whitespace-separated calls and introductory prose remain allowed. A real
+    call ends the round because the model stops to wait for its result; prose
+    after the markup means the model was describing a call, not making one,
+    and running that would act on an example.
     """
 
     def __init__(self):
@@ -368,7 +370,6 @@ class ToolMarkupFilter:
                     # nothing than to show markup.
                     return "".join(out)
                 self.blocks.append(self.buf[:end])
-                self._prose_after_block = False
                 self.buf = self.buf[end + len(TOOL_CLOSE):]
                 self.inside = False
                 continue
@@ -448,9 +449,9 @@ def _recover_chat_tool_calls(text, tool_calls, finish, tools):
     - the server returned no tool calls of its own;
     - the round did not stop at `length` — a call cut off at the cap is
       incomplete, and core already tells the model to issue it again;
-    - the text holds a complete block with only whitespace after it, which is
-      `ToolMarkupFilter`'s rule: prose after the markup means it was an
-      example, not a call.
+    - the text holds complete blocks with only whitespace between and after
+      them, which is `ToolMarkupFilter`'s rule: prose after any block rejects
+      the entire sequence as examples, even if another block follows.
 
     On recovery the blocks leave the text, so history holds the call once, as
     a call, and not a second time as prose.

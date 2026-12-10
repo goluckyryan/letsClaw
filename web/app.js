@@ -2706,6 +2706,7 @@ async function refreshSessions() {
   for (const s of list) {
     const row = node(`srow${s.name === S.session ? ' on' : ''}`);
     row.dataset.name = s.name;
+    row.dataset.discordOwner = s.discord_owner || "";
     row.dataset.messages = s.messages ?? 0;
     row.title = `${s.name} — `
               + (s.turn
@@ -2741,7 +2742,9 @@ async function refreshSessions() {
     ren.innerHTML = '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true">'
                   + '<path d="M11.3 1.7l3 3L5 14l-3.5.5L2 11z" fill="none"'
                   + ' stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>';
-    ren.title = `rename ${s.name}`;
+    ren.disabled = !!s.discord_owner;
+    ren.title = s.discord_owner
+      ? "Rename the original Discord channel instead" : `rename ${s.name}`;
     const del = document.createElement('button');
     del.className = 'del';
     del.textContent = '✕';
@@ -2767,6 +2770,12 @@ $('#side-list').addEventListener('dblclick', (e) => {
 });
 
 async function renameSession(name) {
+  const row = [...document.querySelectorAll('#side-list .srow')]
+    .find(r => r.dataset.name === name);
+  if (row?.dataset.discordOwner) {
+    notice('Rename the original Discord channel instead', 'warn');
+    return;
+  }
   const to = prompt(`Rename session "${name}" to:`, name);
   if (to === null) return;                       // cancelled, as distinct from cleared
   if (!to.trim() || to.trim() === name) return;

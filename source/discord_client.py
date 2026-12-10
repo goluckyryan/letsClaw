@@ -50,6 +50,7 @@ import argparse
 import asyncio
 import io
 import json
+import hashlib
 import logging
 import re
 import secrets
@@ -387,6 +388,7 @@ class Settings:
         # See _resolve_session for what happens when a channel is renamed under
         # a session that already exists.
         self.auto_names = bool(blob.get("auto_names", True))
+        self.names_file = paths.resolve(blob.get("names_file"), str(NAMES_FILE))
         # 0 means never: the channel stays attached for the life of the bot, so
         # a turn run from the WebUI still reaches Discord and there is no idle
         # re-attach to get a session's name wrong. An explicit None/"" (key
@@ -1893,12 +1895,12 @@ class LetsClawBot(discord.Client):
         brand new channel, and its conversation would be left behind under the
         old name.
         """
-        self._names = _load_json(NAMES_FILE, "channel-name map",
+        self._names = _load_json(getattr(self.settings, "names_file", NAMES_FILE), "channel-name map",
                                  "starting from empty")
 
     def _save_names(self):
         # Losing this costs a rename being missed, never a conversation.
-        _save_json(NAMES_FILE, self._names, "channel-name map")
+        _save_json(getattr(self.settings, "names_file", NAMES_FILE), self._names, "channel-name map")
 
     def _load_maps(self):
         """The explicit channel → session map, as /session last left it.
@@ -1914,81 +1916,55 @@ class LetsClawBot(discord.Client):
     def _save_maps(self):
         _save_json(MAPS_FILE, self._maps, "session map")
 
-    async def _rename_core_session(self, old, new):
-        """Move a session to a new name. True if it is now called `new`.
-
-        The one core call that stays spelled out, and not by oversight: it is a
-        POST, and it answers three different ways that matter — 200 is done,
-        404 means there was nothing there so the new name is free, and anything
-        else is a real failure to report. `_core_json` exists to hide a status
-        code behind "a dict or None", which is the wrong shape for this.
-        """
+    async def _rename_core_session(self, old, new, channel, *, create=False):
         try:
+            proof = hashlib.sha256(
+                ("letsClaw-discord:" + self.settings.token).encode()).hexdigest()
             async with self._core_http.post(
-                    f"{self._core_url()}/sessions/{quote(old, safe='')}/rename",
-                    headers=self._auth(), json={"to": new},
+                    f"{self._core_url()}/discord/channels/{channel}/session",
+                    headers={**self._auth(), "X-Discord-Owner": proof},
+                    json={"previous": old, "to": new, "create": create},
                     timeout=aiohttp.ClientTimeout(total=CORE_BOOKKEEPING_S)) as r:
+                body = await r.json()
                 if r.status == 200:
-                    logger.info("renamed session %r -> %r to follow Discord",
-                                old, new)
-                    return True
-                if r.status == 404:
-                    return True     # nothing there to move; `new` is free to use
-                body = (await r.json()).get("error", "")
-                logger.warning("could not rename %r -> %r (%s: %s)",
-                               old, new, r.status, body)
-                return False
+                    return body
+                logger.warning("Discord session migration refused: %s", body)
         except Exception as e:
-            logger.warning("rename %r -> %r failed: %s", old, new, e)
-            return False
+            logger.warning("Discord session migration failed: %s", e)
+        return None
 
     async def migrate_names(self):
-        """Bring existing sessions onto their auto names, at startup.
-
-        Without this the rename only happens when a channel next gets a
-        message, so the sidebar would go on showing raw snowflakes for channels
-        nobody has spoken in yet. Driven by what the core actually has — one
-        GET, then a rename only for sessions that really exist, so a channel
-        with no conversation is left alone rather than conjured into one.
-        """
-        if not self.settings.auto_names:
-            return
-        # Deliberately not session_names()' cached list, though the URL is the
-        # same: this renames sessions off the answer, so a 60-second-old view
-        # is a wrong rename, where for an autocomplete it is only a stale menu.
-        # A warning rather than debug for the same reason — nothing else tells
-        # anyone the startup migration did not run.
-        body = await self._core_json("/sessions", what="list sessions to rename them",
+        body = await self._core_json("/sessions", what="list original Discord sessions",
                                      timeout=CORE_BOOKKEEPING_S, log=logger.warning,
                                      wait_s=CORE_STARTUP_WAIT_S)
         if body is None:
             return
-        existing = {s.get("name") for s in body.get("sessions") or []}
-
-        moved = 0
+        existing = {s["name"] for s in body.get("sessions", [])}
+        changed = False
+        for session in body.get("sessions", []):
+            for key, selected in list(self._maps.items()):
+                if selected not in existing and selected in session.get("previous_names", []):
+                    self._maps[key] = session["name"]
+                    changed = True
+            owner = session.get("discord_owner")
+            if owner:
+                self._names[str(owner)] = session["name"]
+        if changed:
+            self._save_maps()
+        self._save_names()
         for guild in self.guilds:
-            for channel in getattr(guild, "text_channels", []):
-                key = str(channel.id)
-                if key in self._maps:
-                    continue        # /session put it there; auto-naming stays out
-                desired = auto_session_name(channel, guild)
-                previous = self._names.get(key) or f"discord-{channel.id}"
-                if previous == desired or previous not in existing:
-                    # Nothing named that on the core: there is no conversation
-                    # to carry across, and the name will be right on first use.
-                    continue
-                if desired in existing:
-                    logger.warning("cannot rename %r -> %r: that name is taken",
-                                   previous, desired)
-                    continue
-                if await self._rename_core_session(previous, desired):
-                    self._names[key] = desired
-                    existing.discard(previous)
-                    existing.add(desired)
-                    moved += 1
-        if moved:
-            self._save_names()
-            print(f"   renamed {moved} session(s) to match their channels")
+            channels = list(getattr(guild, "text_channels", []))
+            channels += list(getattr(guild, "threads", []))
+            for channel in channels:
+                await self._resolve_session(channel, guild, None, create=False)
+
+    async def on_guild_channel_update(self, before, after):
+        if before.name != after.name:
+            await self._resolve_session(after, after.guild, None, create=False)
+
+    async def on_thread_update(self, before, after):
+        if before.name != after.name:
+            await self._resolve_session(after, after.guild, None, create=False)
 
     def _unclaimed(self, desired, key):
         """`desired`, unless another channel already answers to it.
@@ -2005,8 +1981,8 @@ class LetsClawBot(discord.Client):
         the sidebar is then not quite the name of the channel and that is
         worth being able to find out.
         """
-        claimed = dict(self._names)
-        claimed.update(self._maps)          # /session bindings count too
+        claimed = dict(self._maps)
+        claimed.update(self._names)        # Original identities outrank selections.
         clash = next((cid for cid, name in claimed.items()
                       if name == desired and cid != key), None)
         if clash is None:
@@ -2018,37 +1994,33 @@ class LetsClawBot(discord.Client):
                        key, desired, clash, unique)
         return unique
 
-    async def _resolve_session(self, channel, guild, user_id):
-        """The session name for this channel, following Discord renames.
-
-        Auto-naming, else the snowflake. When the computed name differs from
-        the one used last time, the core session is renamed rather than
-        abandoned — so renaming #esps in Discord carries its conversation
-        across instead of starting an empty one.
-        """
-        if guild is None or not self.settings.auto_names:
-            return session_for(channel, guild, user_id)
-
+    async def _resolve_session(self, channel, guild, user_id, *, create=True):
+        """Migrate the original identity first, then resolve the selection."""
         key = str(channel.id)
-        # /session put this channel somewhere specific: that is user intent,
-        # and nothing — not a Discord rename, not auto-naming — moves it.
-        if key in self._maps:
-            return self._maps[key]
-        desired = self._unclaimed(auto_session_name(channel, guild), key)
-        # No record yet means this bot has not named the channel before, so the
-        # name to migrate from is the one it would have used: the snowflake.
-        previous = self._names.get(key) or f"discord-{channel.id}"
-        if previous != desired:
-            self._bot_renames[key] = desired    # consumed by the renamed event
-            if not await self._rename_core_session(previous, desired):
-                # Busy, or the new name is taken. Keep talking to the session
-                # that holds the conversation and try again next time.
-                self._bot_renames.pop(key, None)
-                return previous
-        if self._names.get(key) != desired:
-            self._names[key] = desired
+        desired = (self._unclaimed(auto_session_name(channel, guild), key)
+                   if guild is not None and self.settings.auto_names
+                   else session_for(channel, guild, user_id))
+        previous = self._names.get(key) or session_for(channel, guild, user_id)
+        self._bot_renames[key] = desired
+        result = await self._rename_core_session(
+            previous, desired, key, create=create and key not in self._maps)
+        if result is None:
+            self._bot_renames.pop(key, None)
+            if key in self._maps:
+                return self._maps[key]
+            raise RuntimeError("original Discord session migration failed; retry when the core is ready")
+        actual = result["name"]
+        if not result.get("missing"):
+            self._names[key] = actual
             self._save_names()
-        return desired
+            changed = False
+            for mapped, selected in list(self._maps.items()):
+                if selected == previous or selected in result.get("previous_names", []):
+                    self._maps[mapped] = actual
+                    changed = True
+            if changed:
+                self._save_maps()
+        return self._maps.get(key, actual)
 
     async def _bridge(self, channel, guild, user_id):
         """The bridge for this channel, opened on first use.
@@ -2086,8 +2058,7 @@ class LetsClawBot(discord.Client):
 
         # Already attached (the channel is no longer idle-detached), so this is
         # where a Discord channel rename is followed: keep the session name in
-        # step with the channel. Cheap when nothing changed — only an actual
-        # rename costs a core call.
+        # step with the channel, independently of the currently mapped session.
         name = await self._resolve_session(channel, guild, user_id)
         if name != bridge.link.session:
             bridge.link.session = name

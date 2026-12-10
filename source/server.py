@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import copy
 import json
+import hashlib
 import logging
 import os
 import secrets
@@ -442,6 +443,22 @@ async def rename_session(request):
             status = 409
         return web.json_response(result, status=status)
     return web.json_response(result)
+
+
+async def discord_session(request):
+    _guard(request)
+    # A bot-only credential, distinct from the shared core/WebUI token. Browsers
+    # never receive the Discord token from GET /config.
+    token = str((request.app["mgr"].config.get("discord") or {}).get("token") or "")
+    expected = hashlib.sha256(("letsClaw-discord:" + token).encode()).hexdigest()
+    supplied = request.headers.get("X-Discord-Owner", "")
+    if not token or not secrets.compare_digest(supplied, expected):
+        raise web.HTTPForbidden(text="Discord bot authentication required")
+    body = await _json_body(request)
+    result = await request.app["mgr"].discord_session(
+        request.match_info["channel"], body.get("previous"), body.get("to"),
+        create=body.get("create") is True)
+    return web.json_response(result, status=200 if result["ok"] else 409)
 
 
 def _voice_refused(status, reason):
@@ -1186,6 +1203,7 @@ def build_app(config, config_path=None, bind=None):
         web.get("/sessions", sessions),
         web.delete("/sessions/{name}", delete_session),
         web.post("/sessions/{name}/rename", rename_session),
+        web.post("/discord/channels/{channel}/session", discord_session),
         web.get("/sessions/{name}/history", session_history),
         web.post("/reload", reload_config),
         web.get("/config", config_get),

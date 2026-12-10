@@ -384,7 +384,7 @@ The name becomes a filename by the same rule `state/` uses — everything outsid
 
 The tool is gated by the ordinary tool allowlist and runs off-loop; it is in `PARALLEL_SAFE`. It searches across sessions, so neither it nor global facts are suitable for separating mutually untrusted users.
 
-`memory.py` itself has no writer: the curated files are written by `memory_edit` in [supervisor.py](#supervisor), which is the only tool that touches them, and the journal's append-only writer in `session.py` has no editing counterpart. Automatic extraction at rollover and an embedding model are not built.
+`memory.py` itself has no writer: the curated files are written by `memory_edit` in [supervisor.py](#supervisor), which is the only tool that touches them, and the journal's append-only writer in `session.py` has no editing counterpart. Curated edits serialize the complete read–validate–modify–replace operation by resolved destination path across supervisors in the core process. The worker holds the lock even if its async caller is cancelled; unrelated destination files remain independent. This assumes one core writer per store and does not coordinate manual edits or separate core processes. Automatic extraction at rollover and an embedding model are not built.
 
 ### Skills: a catalog, never a body
 
@@ -578,7 +578,7 @@ Two stores, deliberately separate:
 
 `save_live` is **atomic by rename**: write `.tmp`, `flush`, `os.fsync`, `os.replace`. Compact JSON, not indented — it runs after every turn.
 
-`load_live` never raises. It skips unparseable files, malformed shapes, and **wrong `LIVE_SCHEMA`** — each with a log line, and **never deletes them**.
+`load_live` first recovers any interrupted rename transaction; recovery failures stop loading rather than expose a partial migration. It skips unparseable live files, malformed shapes, and **wrong `LIVE_SCHEMA`** — each with a log line, and **never deletes them**.
 
 > ⚠️ **Bumping `LIVE_SCHEMA` silently discards every user's live conversation.** `load_live` skips every file at a version other than the one it knows, so a bump is a wipe that leaves the files on disk. A new field is therefore added **additively**: write it in `persist()`, read it in `load_state()` with a default for a file that predates it. `session_id` is in the payload that way. Bump the version only when the old shape is genuinely unreadable. [Principle 12](design-principles.md#12-bookkeeping-must-never-cost-a-turn).
 
@@ -592,9 +592,17 @@ A live session file written before ids existed has none; it is assigned one at t
 
 ### Archives and the index
 
-`save_transcript` → `<sid>_<safe-name>_<stamp>.json`. Encoding **and** writing both go through `to_thread`, because a 262144-token history can be megabytes and would otherwise stall every other session's stream. The write is `paths.atomic_write`, like every other durable write here — not for the rename (the name is fresh, there is nothing to replace) but for the fsync. `roll_over` drops the live history once this returns, so a torn archive is not a damaged copy of the conversation, it is the conversation.
+`save_transcript` → `<sid>_<safe-name>_<stamp>.json`, with `-2`, `-3`, … after the timestamp on collisions. Encoding **and** writing both go through `to_thread`, because a 262144-token history can be megabytes and would otherwise stall every other session's stream. `paths.atomic_write(..., exclusive=True)` fsyncs a sibling temporary file and publishes it with a hard link, refusing to replace an existing destination even if another writer races. Publication requires filesystem hard-link support; failures propagate rather than falling back to an overwrite. The index records the allocated filename. `roll_over` drops the live history once this returns, so a torn archive is not a damaged copy of the conversation, it is the conversation.
 
-`state/sessions/index.jsonl` holds four record types — `archive`, `journal`, `rename`, `delete`. **The index exists because a filename is not an identity**: transcripts written before a rename keep the old name forever, and the id is what joins them. The index is append-only, so `delete` cannot retract the lines its session wrote; the `delete` record is the tombstone that explains why those files are no longer on disk.
+`state/sessions/index.jsonl` holds four record types — `archive`, `journal`, `rename`, `delete`. **A filename is not an identity**: the stable id joins all windows. Normal events append; rename rewrites affected names and file references and appends a rename event. The `delete` record remains the tombstone explaining removed files.
+
+### Session rename transactions
+
+Rename migrates the live save, previous saves, archives, journals, per-session behavior, id registry, index and stored transcript references. Stable ids select historical artifacts; id-less legacy artifacts require exact metadata. Unrelated content and existing destinations are preserved; collisions refuse the rename. Historical live snapshots remain backups, not competing startup candidates. Shared behavior-path collisions are refused rather than moving another session's instructions.
+
+Session turn/save locks and a task-reentrant storage gate serialize migration with durable writers. Before changes, `state/live/.rename-transaction` durably records before/after images. All destinations are written before sources are removed. A commit marker precedes publishing the new in-memory identity; failure restores before images. Startup and subsequent writers recover pending transactions first (rollback uncommitted, finish committed); an unrecoverable journal fails closed. HTTP cancellation waits for completion. Keep a single core writer per store; external/manual writers are not coordinated by these process-local locks.
+
+Live payloads retain `previous_names` for stale reconnects and Discord mapping reconciliation, plus `discord_owner` independently of current channel mappings. The authored shared configuration is not rewritten by a session rename.
 
 `purge_archives` (called by `/new` and by deleting a session) **refuses an empty or all-zero id**, because `"0"*8` is the shared prefix used by id-less writers and matching on it could take out someone else's archive. There is no undo.
 
