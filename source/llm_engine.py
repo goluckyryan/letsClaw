@@ -27,6 +27,9 @@ logger = logging.getLogger("letclaw.engine")
 #   <tool_call><function=exec><parameter=command>ls</parameter></function></tool_call>
 #   <tool_call>{"name": "exec", "arguments": {"command": "ls"}}</tool_call>
 #
+# After a reasoning cutoff the model may omit the outer <tool_call> wrapper;
+# the bare <function=...> block must follow the same recovery rules.
+#
 # The chat endpoint parses these itself, but not always: llama.cpp's parser
 # sometimes gives up on a well-formed call and returns it as message.content
 # with no tool_calls, and the turn then ended on it as if it were the answer.
@@ -35,6 +38,7 @@ logger = logging.getLogger("letclaw.engine")
 # with prose after it is the model writing about a call, and running it would
 # act on an example.
 TOOL_OPEN, TOOL_CLOSE = "<tool_call>", "</tool_call>"
+FUNCTION_OPEN, FUNCTION_CLOSE = "<function=", "</function>"
 _FUNC_RE = re.compile(r"<function=([^>\s]+)\s*>(.*)</function>", re.S)
 _PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
 
@@ -335,7 +339,7 @@ class ToolMarkupFilter:
     """Splits a raw text stream into text to show and tool calls to run.
 
     Fed chunk by chunk, it returns only the text safe to forward: a complete
-    <tool_call> block is taken out and kept, and a partial one is held back
+    <tool_call> or bare <function=...> block is kept, and a partial one is held back
     until it is one or the other. That is what stops a client rendering half an
     XML tag, and what stopped Discord posting the whole call as prose.
 
@@ -351,6 +355,7 @@ class ToolMarkupFilter:
         self.buf = ""
         self.blocks = []
         self.inside = False
+        self.close = TOOL_CLOSE
         self._prose_after_block = False
 
     def _note_text(self, text):
@@ -362,26 +367,34 @@ class ToolMarkupFilter:
         out = []
         while True:
             if self.inside:
-                end = self.buf.find(TOOL_CLOSE)
+                end = self.buf.find(self.close)
                 if end < 0:
                     # Still inside the call; nothing here is for the reader. A
                     # stray <tool_call> that never closes swallows the rest of
                     # the round, which is the safe way round: better to show
                     # nothing than to show markup.
                     return "".join(out)
-                self.blocks.append(self.buf[:end])
-                self.buf = self.buf[end + len(TOOL_CLOSE):]
+                block_end = end + len(self.close)
+                self.blocks.append(self.buf[:block_end] if self.close == FUNCTION_CLOSE
+                                   else self.buf[:end])
+                self.buf = self.buf[block_end:]
                 self.inside = False
                 continue
-            start = self.buf.find(TOOL_OPEN)
-            if start >= 0:
+            starts = [(pos, marker) for marker in (TOOL_OPEN, FUNCTION_OPEN)
+                      if (pos := self.buf.find(marker)) >= 0]
+            if starts:
+                start, marker = min(starts)
                 before = self.buf[:start]
                 out.append(before)
                 self._note_text(before)
-                self.buf = self.buf[start + len(TOOL_OPEN):]
+                self.close = TOOL_CLOSE if marker == TOOL_OPEN else FUNCTION_CLOSE
+                # A bare function needs its opening tag for parse_tool_block.
+                offset = start + len(marker) if marker == TOOL_OPEN else start
+                self.buf = self.buf[offset:]
                 self.inside = True
                 continue
-            keep = _partial_suffix(self.buf, TOOL_OPEN)
+            keep = max(_partial_suffix(self.buf, marker)
+                       for marker in (TOOL_OPEN, FUNCTION_OPEN))
             cut = len(self.buf) - keep
             before = self.buf[:cut]
             out.append(before)
@@ -457,7 +470,7 @@ def _recover_chat_tool_calls(text, tool_calls, finish, tools):
     a call, and not a second time as prose.
     """
     if (not tools or tool_calls or finish == "length"
-            or not text or TOOL_CLOSE not in text):
+            or not text or not any(tag in text for tag in (TOOL_CLOSE, FUNCTION_CLOSE))):
         return text, tool_calls
     f = ToolMarkupFilter()
     visible = f.feed(text) + f.finish()

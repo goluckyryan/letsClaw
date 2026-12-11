@@ -38,7 +38,8 @@ import session as store
 import skills as skilllib
 import supervisor
 import voice
-from llm_engine import ChatResult, RoundInterrupted, TOOL_CLOSE, TOOL_OPEN
+from llm_engine import (ChatResult, RoundInterrupted, TOOL_CLOSE, TOOL_OPEN,
+                        FUNCTION_CLOSE, FUNCTION_OPEN)
 from ssh_forward import SSHForwardManager
 from token_counter import (count_text, count_tools, corrected_messages,
                            corrected_text, schema_cost, tokenizer_status)
@@ -596,7 +597,8 @@ def _reconstruct_turn(region, turn_id, blocks):
 # the parser's, and a second copy of it in this file is how the stripper and
 # the parser drift apart without either one looking wrong.
 _TOOL_BLOCK_RE = re.compile(
-    f"{re.escape(TOOL_OPEN)}.*?(?:{re.escape(TOOL_CLOSE)}|\\Z)", re.S)
+    f"{re.escape(TOOL_OPEN)}.*?(?:{re.escape(TOOL_CLOSE)}|\\Z)"
+    f"|{re.escape(FUNCTION_OPEN)}.*?(?:{re.escape(FUNCTION_CLOSE)}|\\Z)", re.S)
 
 
 def strip_tool_markup(text):
@@ -605,7 +607,7 @@ def strip_tool_markup(text):
     A resume is offered no tools — there is no way to splice a result into the
     middle of an unclosed thinking block — so a model that decides mid-thought
     to run `exec` has no call to make and types the chat template's own
-    <tool_call> XML into its text instead.
+    <tool_call> XML (or a bare <function=...> block) into its text instead.
 
     Only the chat transport arrives here with that markup intact. On raw,
     ToolMarkupFilter has already lifted whole blocks out of the text and
@@ -615,7 +617,7 @@ def strip_tool_markup(text):
     nothing. What is left afterwards is the narration around the call — which
     wrote_whole_tool_call() is here to say is not an answer.
     """
-    if not text or TOOL_OPEN not in text:
+    if not text or not any(tag in text for tag in (TOOL_OPEN, FUNCTION_OPEN)):
         return text
     return _TOOL_BLOCK_RE.sub("", text).strip()
 
@@ -632,7 +634,7 @@ def wrote_whole_tool_call(text):
     real. A stray closing tag with no opening one counts too: it is still
     markup, and still not something to hand a reader as the answer.
     """
-    return bool(text) and TOOL_CLOSE in text
+    return bool(text) and any(tag in text for tag in (TOOL_CLOSE, FUNCTION_CLOSE))
 
 
 class Session:

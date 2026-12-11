@@ -212,7 +212,7 @@ Resuming a thought means asking the server to *continue* a half-written reply ra
 
 Two consequences of the raw transport are worth knowing before writing a fourth client, because neither is visible in the protocol:
 
-- **Tool calls are not offered on the raw resume path.** `/completion` returns plain text and cannot report a tool call properly, so the model is asked for words instead and any `<tool_call>` markup that arrives anyway is stripped rather than executed. On the chat endpoint the server parses calls correctly, which is why `ToolMarkupFilter` is confined to the raw transport — executing markup on the chat path would mean running a tool call the model was merely *writing about* ([principle 9](design-principles.md#9-fail-toward-the-safe-side)).
+- **Tool schemas are not offered on the raw resume path.** `/completion` returns plain text, but `ToolMarkupFilter` recovers complete `<tool_call>` blocks and bare `<function=...>` blocks as calls when no prose follows any block. Bare functions occur after reasoning cutoffs and use the same chunk buffering and incomplete-call guards as wrapped calls. Chat recovery applies the same rule only when tools were offered and the round did not hit `length`. A tool-free chat resume containing either form goes to the tool-enabled closing round instead of ending the turn on XML or its surrounding narration ([principle 9](design-principles.md#9-fail-toward-the-safe-side)).
 - **`/apply-template` is a llama.cpp endpoint**, so the raw path cannot work against any other server even where `/completion` exists.
 
 ### How reasoning is parsed off the wire
